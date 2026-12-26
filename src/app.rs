@@ -1,0 +1,833 @@
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ratatui::layout::Size;
+use ratatui::widgets::ListState;
+
+use crate::colors::Colors;
+use crate::desktop;
+use crate::filter;
+use crate::git;
+use crate::keys::Action;
+use crate::listing::{self, Entry, Kind, Sort, WALK_LIMIT};
+use crate::perms::{self, Plan};
+use crate::picture;
+use crate::preview::{Content, Target};
+use crate::search::{self, Match, Search};
+use crate::worker::{Event, Walk, Workers};
+
+const MIN_PATTERN: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Browse,
+    Recursive(Kind),
+    Search,
+}
+
+/// What the main loop must do after an action.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    Edit { path: PathBuf, line: Option<usize> },
+    Quit { cwd: Option<PathBuf> },
+    Open(PathBuf),
+    Copy { paths: Vec<PathBuf>, windows: bool },
+    Code(PathBuf),
+}
+
+/// The steps of a permission fix.
+pub enum Fix {
+    Scanning { roots: Vec<PathBuf>, _scan: Walk },
+    Confirm { roots: Vec<PathBuf>, plan: Plan },
+    Applying,
+}
+
+pub struct App {
+    /// Items chosen with Tab, for copy and for the permission fix.
+    pub marked: BTreeSet<PathBuf>,
+    pub fix: Option<Fix>,
+    fix_job: u64,
+    pub dir: PathBuf,
+    pub mode: Mode,
+    pub query: String,
+    pub hidden: bool,
+    pub sort: Sort,
+    pub entries: Vec<Entry>,
+    pub visible: Vec<usize>,
+    pub matches: Vec<Match>,
+    pub list: ListState,
+    /// Rows of the list on screen, set while drawing.
+    pub page: usize,
+    pub git: Option<git::Status>,
+    pub preview: Content,
+    pub preview_on: bool,
+    /// The preview pane shows `stat` of the selection.
+    pub info: bool,
+    /// Scroll position of the key list, while it is open.
+    pub help: Option<u16>,
+    /// Size of the preview pane, set while drawing.
+    pub preview_area: Size,
+    /// Set when the screen must be cleared, to remove an image.
+    pub repaint: bool,
+    pub scroll: u16,
+    pub busy: bool,
+    /// Answer to the last action. The next key clears it.
+    pub message: Option<String>,
+    /// Why the list on screen is incomplete. It stays as long as the list does.
+    pub notice: Option<String>,
+    pub git_error: Option<String>,
+    /// Confirmation of the last action.
+    pub done: Option<String>,
+    pub colors: Colors,
+    workers: Workers,
+    previewed: Option<Target>,
+    walk: Option<Walk>,
+    search: Option<Search>,
+    job: u64,
+}
+
+impl App {
+    pub fn new(dir: &Path, workers: Workers) -> io::Result<Self> {
+        let mut app = Self {
+            marked: BTreeSet::new(),
+            fix: None,
+            fix_job: 0,
+            dir: PathBuf::new(),
+            mode: Mode::Browse,
+            query: String::new(),
+            hidden: true,
+            sort: Sort::Name,
+            entries: Vec::new(),
+            visible: Vec::new(),
+            matches: Vec::new(),
+            list: ListState::default(),
+            page: 10,
+            git: None,
+            preview: Content::default(),
+            preview_on: true,
+            info: false,
+            help: None,
+            preview_area: Size::ZERO,
+            repaint: false,
+            scroll: 0,
+            busy: false,
+            message: None,
+            notice: None,
+            git_error: None,
+            done: None,
+            colors: Colors::from_env(),
+            workers,
+            previewed: None,
+            walk: None,
+            search: None,
+            job: 0,
+        };
+        app.enter(dir.canonicalize()?, None)?;
+        Ok(app)
+    }
+
+    pub fn handle(&mut self, action: Action) -> Effect {
+        self.message = None;
+        self.done = None;
+        if self.help.is_some() {
+            return self.handle_in_help(action);
+        }
+        if self.fix.is_some() {
+            return self.handle_in_fix(action);
+        }
+        match action {
+            Action::Help => self.show_help(true),
+            Action::Mark => self.toggle_mark(),
+            Action::FixPermissions => self.plan_fix(),
+            // `?` also opens the help, unless it is part of a filter or a search.
+            Action::Type('?') if self.question_mark_is_help() => {
+                self.show_help(true);
+            }
+            Action::Type(c) => {
+                self.query.push(c);
+                self.query_changed();
+            }
+            Action::Erase => {
+                if self.query.pop().is_some() {
+                    self.query_changed();
+                } else {
+                    self.parent();
+                }
+            }
+            Action::Move(step) => self.select(self.position().saturating_add_signed(step)),
+            Action::Page(step) => {
+                let rows = step * self.page.max(1) as isize;
+                self.select(self.position().saturating_add_signed(rows));
+            }
+            Action::First => self.select(0),
+            Action::Last => self.select(usize::MAX),
+            Action::Open => return self.open(),
+            Action::Parent => self.parent(),
+            Action::Edit => return self.edit(),
+            Action::ChangeDir => {
+                return Effect::Quit {
+                    cwd: Some(self.dir.clone()),
+                };
+            }
+            Action::ListDirs | Action::ListFiles => {
+                self.marked.clear();
+                let dirs = action == Action::ListDirs;
+                self.list_recursive(if dirs { Kind::Dirs } else { Kind::Files });
+            }
+            Action::Search => {
+                self.marked.clear();
+                self.start_search_mode();
+            }
+            Action::Launch => return Effect::Open(self.current_path()),
+            Action::CopyPath => return self.copy(false),
+            Action::CopyWindowsPath => return self.copy(true),
+            Action::Code => return Effect::Code(self.dir.clone()),
+            Action::ToggleInfo => self.info = !self.info,
+            Action::TogglePreview => self.toggle_preview(),
+            Action::ToggleHidden => {
+                self.hidden = !self.hidden;
+                self.reload();
+            }
+            Action::NextSort => self.resort(),
+            Action::ScrollPreview(step) => {
+                let half = (self.page / 2).max(1) as i32 * step as i32;
+                let height = match &self.preview {
+                    Content::Text(text) => text.height(),
+                    Content::Image { .. } => 0,
+                };
+                let last = height.saturating_sub(1) as i32;
+                self.scroll = (i32::from(self.scroll) + half).clamp(0, last.max(0)) as u16;
+            }
+            Action::Back => return self.back(),
+            Action::Quit => return Effect::Quit { cwd: None },
+        }
+        Effect::None
+    }
+
+    pub fn apply(&mut self, event: Event) {
+        match event {
+            Event::Failed(message) => self.message = Some(message),
+            Event::Planned(id, plan) if id == self.fix_job => self.planned(plan),
+            Event::Fixed(outcome) => self.fixed(outcome),
+            Event::Walked(id, batch) if id == self.job => {
+                let keep = self.selected_path();
+                self.entries.extend(batch);
+                self.refilter(keep.as_deref());
+            }
+            Event::WalkDone(id, summary) if id == self.job => {
+                self.busy = false;
+                let keep = self.selected_path();
+                self.sort.apply(&mut self.entries);
+                self.refilter(keep.as_deref());
+                if summary.truncated {
+                    self.notice = Some(format!("Only the first {WALK_LIMIT} items are listed"));
+                } else {
+                    self.report_unreadable(summary.unreadable);
+                }
+            }
+            Event::Searched(id, update) if id == self.job => match update {
+                search::Update::Matches(found) => {
+                    self.matches.extend(found);
+                    if self.list.selected().is_none() {
+                        self.select(0);
+                    }
+                }
+                search::Update::Done { note } => {
+                    self.busy = false;
+                    self.notice = note;
+                }
+            },
+            Event::Git(dir, result) if dir == self.dir => match result {
+                Ok(status) => self.git = status,
+                Err(e) => self.git_error = Some(e),
+            },
+            Event::Preview(target, content) if Some(&target) == self.previewed.as_ref() => {
+                self.show_preview(content);
+            }
+            _ => {}
+        }
+    }
+
+    fn show_preview(&mut self, content: Content) {
+        self.repaint |= matches!(self.preview, Content::Image { .. });
+        self.preview = content;
+    }
+
+    /// Asks for a new preview when the selection changed.
+    pub fn sync_preview(&mut self) {
+        let wanted = self.preview_on || self.info;
+        let target = self.selected_target().filter(|_| wanted);
+        if target == self.previewed {
+            return;
+        }
+        self.scroll = 0;
+        self.show_preview(Content::default());
+        if let Some(target) = &target
+            && !self.workers.preview(target.clone())
+        {
+            self.message = Some("Previews stopped; restart qfm".into());
+        }
+        self.previewed = target;
+    }
+
+    /// Reads the folder again, for example after the editor closed.
+    pub fn reload(&mut self) {
+        let keep = self.selected_path();
+        self.previewed = None;
+        self.refresh_git();
+        match self.mode {
+            Mode::Browse => {
+                if let Err(e) = self.load(keep.as_deref()) {
+                    self.entries.clear();
+                    self.refilter(None);
+                    self.message = Some(format!("Cannot read folder: {e}"));
+                }
+            }
+            Mode::Recursive(kind) => self.list_recursive(kind),
+            Mode::Search => self.run_search(),
+        }
+    }
+
+    fn refresh_git(&mut self) {
+        self.git = None;
+        self.git_error = None;
+        self.workers.git(&self.dir);
+    }
+
+    pub fn needs_more_text(&self) -> bool {
+        self.mode == Mode::Search && self.query.chars().count() < MIN_PATTERN
+    }
+
+    pub fn open_externally(&mut self, path: &Path) {
+        match desktop::open(path, self.workers.reporter()) {
+            Ok(()) => self.done = Some(format!("Opening {}", path.display())),
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    pub fn open_in_code(&mut self, dir: &Path) {
+        match desktop::code(dir, self.workers.reporter()) {
+            Ok(()) => self.done = Some(format!("Opening VS Code on {}", dir.display())),
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    pub fn copy_paths(&mut self, paths: &[PathBuf], windows: bool) {
+        match desktop::copy(paths, windows) {
+            Ok(text) => self.done = Some(format!("Copied {text}")),
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    pub fn row_count(&self) -> usize {
+        match self.mode {
+            Mode::Search => self.matches.len(),
+            _ => self.visible.len(),
+        }
+    }
+
+    pub fn selected_entry(&self) -> Option<&Entry> {
+        let index = *self.visible.get(self.list.selected()?)?;
+        self.entries.get(index)
+    }
+
+    fn selected_match(&self) -> Option<&Match> {
+        self.matches.get(self.list.selected()?)
+    }
+
+    fn selected_path(&self) -> Option<PathBuf> {
+        self.selected_entry().map(|e| e.path.clone())
+    }
+
+    fn selected_target(&self) -> Option<Target> {
+        let (path, line) = match self.mode {
+            Mode::Search => {
+                let found = self.selected_match()?;
+                (found.path.clone(), Some(found.line))
+            }
+            _ => (self.selected_path()?, None),
+        };
+        let area = if !self.info && picture::is_image(&path) {
+            self.preview_area
+        } else {
+            Size::ZERO
+        };
+        Some(Target {
+            path,
+            line,
+            hidden: self.hidden,
+            info: self.info,
+            area,
+        })
+    }
+
+    /// The selected item, or the current folder when the list is empty.
+    fn current_path(&self) -> PathBuf {
+        self.selected_target()
+            .map_or_else(|| self.dir.clone(), |target| target.path)
+    }
+
+    fn copy(&self, windows: bool) -> Effect {
+        let paths = if self.marked.is_empty() {
+            vec![self.current_path()]
+        } else {
+            self.marked.iter().cloned().collect()
+        };
+        Effect::Copy { paths, windows }
+    }
+
+    fn toggle_mark(&mut self) {
+        // The rows of a search are matches, not the entries of the folder list.
+        if self.mode == Mode::Search {
+            self.message = Some("Marking is not available in content search".into());
+            return;
+        }
+        let Some(path) = self.selected_path() else {
+            return;
+        };
+        if !self.marked.remove(&path) {
+            self.marked.insert(path);
+        }
+        self.select(self.position() + 1);
+    }
+
+    /// Works on the marked items, or else on the one under the cursor.
+    fn plan_fix(&mut self) {
+        let roots: Vec<PathBuf> = if self.marked.is_empty() {
+            self.selected_target()
+                .map(|target| target.path)
+                .into_iter()
+                .collect()
+        } else {
+            self.marked.iter().cloned().collect()
+        };
+        if roots.is_empty() {
+            self.message = Some("Nothing is selected".into());
+            return;
+        }
+        self.fix_job += 1;
+        let scan = self.workers.plan_permissions(self.fix_job, roots.clone());
+        self.set_fix(Some(Fix::Scanning { roots, _scan: scan }));
+    }
+
+    fn planned(&mut self, plan: Plan) {
+        let Some(Fix::Scanning { roots, .. }) = self.fix.take() else {
+            return;
+        };
+        if plan.too_many {
+            self.message = Some(format!(
+                "More than {} items would change; choose a smaller folder",
+                perms::LIMIT
+            ));
+        } else if !plan.changes.is_empty() {
+            self.set_fix(Some(Fix::Confirm { roots, plan }));
+        } else if plan.unreadable > 0 || plan.hard_linked > 0 {
+            self.message = Some(format!(
+                "Nothing changed: {} unreadable, {} hard-linked",
+                plan.unreadable, plan.hard_linked
+            ));
+        } else {
+            self.done = Some("Permissions are already right".into());
+        }
+    }
+
+    fn handle_in_fix(&mut self, action: Action) -> Effect {
+        match (&self.fix, action) {
+            (Some(Fix::Applying), _) => {
+                self.message = Some("Wait until the permissions are changed".into());
+            }
+            (_, Action::Quit) => return Effect::Quit { cwd: None },
+            (Some(Fix::Confirm { .. }), Action::Type('y' | 'Y')) => {
+                if let Some(Fix::Confirm { plan, .. }) = self.fix.take() {
+                    self.workers.fix_permissions(plan.changes);
+                    self.set_fix(Some(Fix::Applying));
+                }
+            }
+            (Some(Fix::Confirm { .. }), Action::Type('n' | 'N') | Action::Back)
+            | (Some(Fix::Scanning { .. }), Action::Back) => {
+                self.fix_job += 1;
+                self.set_fix(None);
+                self.done = Some("Nothing was changed".into());
+            }
+            _ => {}
+        }
+        Effect::None
+    }
+
+    fn set_fix(&mut self, fix: Option<Fix>) {
+        self.fix = fix;
+        // An image is not part of the cell grid, so the screen is cleared.
+        self.repaint |= matches!(self.preview, Content::Image { .. });
+    }
+
+    fn fixed(&mut self, outcome: perms::Outcome) {
+        self.set_fix(None);
+        self.marked.clear();
+        self.reload();
+        match outcome.first_error {
+            Some(error) => {
+                self.message = Some(format!(
+                    "Changed {}, failed {}: {error}",
+                    outcome.changed, outcome.failed
+                ));
+            }
+            None => self.done = Some(format!("Changed {} items", outcome.changed)),
+        }
+    }
+
+    fn position(&self) -> usize {
+        self.list.selected().unwrap_or(0)
+    }
+
+    fn select(&mut self, row: usize) {
+        let last = self.row_count().checked_sub(1);
+        self.list.select(last.map(|last| row.min(last)));
+    }
+
+    /// Shows `dir`. On failure the current folder stays on screen.
+    fn enter(&mut self, dir: PathBuf, select: Option<&Path>) -> io::Result<()> {
+        let folder = listing::read_folder(&dir, self.hidden)?;
+        self.stop_jobs();
+        self.marked.clear();
+        self.dir = dir;
+        self.mode = Mode::Browse;
+        self.query.clear();
+        self.refresh_git();
+        self.show(folder, select);
+        Ok(())
+    }
+
+    fn load(&mut self, select: Option<&Path>) -> io::Result<()> {
+        let folder = listing::read_folder(&self.dir, self.hidden)?;
+        self.show(folder, select);
+        Ok(())
+    }
+
+    fn show(&mut self, folder: listing::Folder, select: Option<&Path>) {
+        self.entries = folder.entries;
+        self.sort.apply(&mut self.entries);
+        self.refilter(select);
+        self.notice = None;
+        self.report_unreadable(folder.unreadable);
+    }
+
+    fn report_unreadable(&mut self, count: usize) {
+        if count > 0 {
+            self.notice = Some(format!("{count} items could not be read"));
+        }
+    }
+
+    fn refilter(&mut self, select: Option<&Path>) {
+        self.visible = filter::fuzzy(&self.query, &self.entries);
+        let row = select.and_then(|path| {
+            self.visible
+                .iter()
+                .position(|&i| self.entries[i].path == path)
+        });
+        self.select(row.unwrap_or(0));
+    }
+
+    fn query_changed(&mut self) {
+        match self.mode {
+            Mode::Search => self.run_search(),
+            _ => self.refilter(None),
+        }
+    }
+
+    fn stop_jobs(&mut self) {
+        self.job += 1;
+        self.walk = None;
+        self.search = None;
+        self.busy = false;
+        self.notice = None;
+        self.matches.clear();
+    }
+
+    fn open(&mut self) -> Effect {
+        match self.selected_entry() {
+            Some(entry) if entry.is_dir && self.mode != Mode::Search => {
+                let path = entry.path.clone();
+                let result = path.canonicalize().and_then(|dir| self.enter(dir, None));
+                if let Err(e) = result {
+                    self.message = Some(format!("Cannot open folder: {e}"));
+                }
+                Effect::None
+            }
+            _ => self.edit(),
+        }
+    }
+
+    fn edit(&mut self) -> Effect {
+        match self.selected_target() {
+            Some(Target { path, line, .. }) if path.is_file() => Effect::Edit { path, line },
+            Some(_) => {
+                self.message = Some("Not a file".into());
+                Effect::None
+            }
+            None => Effect::None,
+        }
+    }
+
+    fn parent(&mut self) {
+        if self.mode != Mode::Browse {
+            self.leave_mode();
+            return;
+        }
+        let Some(parent) = self.dir.parent().map(Path::to_owned) else {
+            return;
+        };
+        let child = self.dir.clone();
+        if let Err(e) = self.enter(parent, Some(&child)) {
+            self.message = Some(format!("Cannot open folder: {e}"));
+        }
+    }
+
+    pub fn question_mark_is_help(&self) -> bool {
+        self.query.is_empty() && self.mode != Mode::Search
+    }
+
+    fn show_help(&mut self, open: bool) {
+        self.help = open.then_some(0);
+        // An image is not part of the cell grid, so the screen is cleared.
+        self.repaint |= matches!(self.preview, Content::Image { .. });
+    }
+
+    /// The popup takes all keys: the arrows scroll it, and any other key closes it.
+    fn handle_in_help(&mut self, action: Action) -> Effect {
+        match action {
+            Action::Move(step) => {
+                self.help = self.help.map(|row| row.saturating_add_signed(step as i16));
+            }
+            Action::Quit => return Effect::Quit { cwd: None },
+            _ => self.show_help(false),
+        }
+        Effect::None
+    }
+
+    fn toggle_preview(&mut self) {
+        self.preview_on = !self.preview_on;
+        self.done = Some(if self.preview_on {
+            "Preview on (needs 80 columns)".into()
+        } else {
+            "Preview off".into()
+        });
+    }
+
+    fn back(&mut self) -> Effect {
+        if self.info {
+            self.info = false;
+        } else if !self.marked.is_empty() {
+            self.marked.clear();
+        } else if self.mode != Mode::Browse {
+            self.leave_mode();
+        } else if !self.query.is_empty() {
+            self.query.clear();
+            self.refilter(None);
+        } else {
+            return Effect::Quit { cwd: None };
+        }
+        Effect::None
+    }
+
+    fn leave_mode(&mut self) {
+        self.stop_jobs();
+        self.marked.clear();
+        self.mode = Mode::Browse;
+        self.query.clear();
+        self.entries.clear();
+        self.visible.clear();
+        self.reload();
+    }
+
+    fn list_recursive(&mut self, kind: Kind) {
+        self.stop_jobs();
+        if self.mode == Mode::Search {
+            self.query.clear();
+        }
+        self.mode = Mode::Recursive(kind);
+        self.entries.clear();
+        self.refilter(None);
+        self.busy = true;
+        self.walk = Some(self.workers.walk(self.job, &self.dir, kind, self.hidden));
+    }
+
+    fn start_search_mode(&mut self) {
+        self.stop_jobs();
+        self.mode = Mode::Search;
+        self.query.clear();
+        self.list.select(None);
+    }
+
+    fn run_search(&mut self) {
+        self.stop_jobs();
+        self.list.select(None);
+        self.previewed = None;
+        if self.needs_more_text() {
+            return;
+        }
+        match self
+            .workers
+            .search(self.job, &self.dir, &self.query, self.hidden)
+        {
+            Ok(search) => {
+                self.search = Some(search);
+                self.busy = true;
+            }
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    fn resort(&mut self) {
+        // Search results keep the order of `rg`.
+        if self.mode == Mode::Search {
+            return;
+        }
+        self.sort = self.sort.next();
+        let keep = self.selected_path();
+        self.sort.apply(&mut self.entries);
+        self.refilter(keep.as_deref());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use ratatui_image::picker::Picker;
+
+    use super::*;
+
+    fn app() -> (tempfile::TempDir, App) {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        fs::write(tmp.path().join("sub/inner.txt"), "x").unwrap();
+        fs::write(tmp.path().join("a.txt"), "x").unwrap();
+        let (workers, _) = Workers::new(Picker::halfblocks());
+        let app = App::new(tmp.path(), workers).unwrap();
+        (tmp, app)
+    }
+
+    fn selected(app: &App) -> &str {
+        &app.selected_entry().unwrap().name
+    }
+
+    #[test]
+    fn parent_keeps_the_cursor_on_the_folder_left() {
+        let (_tmp, mut app) = app();
+        app.handle(Action::Open);
+        assert_eq!(selected(&app), "inner.txt");
+        app.handle(Action::Parent);
+        assert_eq!(selected(&app), "sub");
+    }
+
+    #[test]
+    fn open_on_a_file_asks_for_the_editor() {
+        let (_tmp, mut app) = app();
+        app.handle(Action::Last);
+        let path = app.dir.join("a.txt");
+        assert_eq!(app.handle(Action::Open), Effect::Edit { path, line: None });
+    }
+
+    #[test]
+    fn back_clears_the_filter_before_it_quits() {
+        let (_tmp, mut app) = app();
+        app.handle(Action::Type('a'));
+        assert_eq!(app.row_count(), 1);
+        assert_eq!(app.handle(Action::Back), Effect::None);
+        assert_eq!(app.row_count(), 2);
+        assert_eq!(app.handle(Action::Back), Effect::Quit { cwd: None });
+    }
+
+    #[test]
+    fn open_and_copy_use_the_selection() {
+        let (_tmp, mut app) = app();
+        let path = app.dir.join("sub");
+        assert_eq!(app.handle(Action::Launch), Effect::Open(path));
+        app.handle(Action::Type('#'));
+        let path = app.dir.clone();
+        let copy = Effect::Copy {
+            paths: vec![path],
+            windows: true,
+        };
+        assert_eq!(app.handle(Action::CopyWindowsPath), copy);
+    }
+
+    #[test]
+    fn escape_closes_the_info_before_it_quits() {
+        let (_tmp, mut app) = app();
+        app.handle(Action::ToggleInfo);
+        assert_eq!(app.handle(Action::Back), Effect::None);
+        assert!(!app.info);
+        let dir = app.dir.clone();
+        assert_eq!(app.handle(Action::Code), Effect::Code(dir));
+    }
+
+    #[test]
+    fn the_help_takes_the_keys_until_it_closes() {
+        let (_tmp, mut app) = app();
+        app.handle(Action::Type('?'));
+        assert_eq!(app.help, Some(0));
+        app.handle(Action::Move(1));
+        assert_eq!(app.help, Some(1));
+        assert_eq!(app.handle(Action::Back), Effect::None);
+        assert_eq!((app.help, app.query.as_str()), (None, ""));
+        app.handle(Action::Type('a'));
+        app.handle(Action::Type('?'));
+        assert_eq!((app.help, app.query.as_str()), (None, "a?"));
+    }
+
+    #[test]
+    fn a_search_row_cannot_be_marked() {
+        let (_tmp, mut app) = app();
+        app.handle(Action::Search);
+        app.handle(Action::Mark);
+        assert!(app.marked.is_empty() && app.message.is_some());
+    }
+
+    #[test]
+    fn marks_choose_the_paths_to_copy() {
+        let (_tmp, mut app) = app();
+        app.handle(Action::Mark);
+        app.handle(Action::Mark);
+        let paths = vec![app.dir.join("a.txt"), app.dir.join("sub")];
+        let copy = Effect::Copy {
+            paths,
+            windows: false,
+        };
+        assert_eq!(app.handle(Action::CopyPath), copy);
+        assert_eq!(app.handle(Action::Back), Effect::None);
+        assert!(app.marked.is_empty());
+    }
+
+    #[test]
+    fn change_dir_returns_the_current_folder() {
+        let (_tmp, mut app) = app();
+        app.handle(Action::Open);
+        let cwd = Some(app.dir.clone());
+        assert_eq!(app.handle(Action::ChangeDir), Effect::Quit { cwd });
+    }
+
+    #[test]
+    fn incomplete_results_stay_reported_after_a_key() {
+        let (_tmp, mut app) = app();
+        app.message = Some("editor failed".into());
+        let summary = listing::WalkSummary {
+            unreadable: 1,
+            truncated: false,
+        };
+        app.apply(Event::WalkDone(app.job, summary));
+        assert_eq!(app.message.as_deref(), Some("editor failed"));
+        app.handle(Action::Move(1));
+        assert_eq!(app.notice.as_deref(), Some("1 items could not be read"));
+    }
+
+    #[test]
+    fn a_folder_that_vanished_is_reported() {
+        let (tmp, mut app) = app();
+        fs::remove_dir_all(tmp.path().join("sub")).unwrap();
+        app.handle(Action::Open);
+        assert!(app.message.is_some());
+    }
+}

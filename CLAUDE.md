@@ -1,0 +1,27 @@
+# qfm
+
+Terminal file manager in Rust (ratatui). It replaces the fzf-based `fm` function in `~/.dotfiles/zsh/zfunctions.zsh`.
+
+## Commands
+
+- `make test` - unit tests
+- `make test-tui` - drives the release binary in a PTY (needs Python `pexpect` and `pyte`)
+- `make lint` - `cargo fmt --check` and clippy with warnings as errors
+- `make install` - copies the release binary to `~/.local/bin`
+
+The Makefile sets `CARGO_TARGET_DIR` under `~/.cache`, because builds on `/mnt/e` are slow.
+
+## Structure
+
+- `app.rs` holds the state. `keys.rs` maps keys to actions. `ui.rs` only draws.
+- `footer.rs` draws the bottom bar, `help.rs` the key popup (keep it equal to `keys.rs`). `preview.rs` builds text and folder previews, `picture.rs` image previews.
+- `colors.rs` maps `LS_COLORS` to styles. `desktop.rs` opens files and copies paths. Tests must use stand-ins for `explorer.exe` and `clip.exe`.
+- `worker.rs` runs previews, walks, git and `rg` on threads. Results carry a job id or a target, so stale results are dropped.
+- `perms.rs` plans and applies the permission fix, `confirm.rs` asks first. It must never add a permission.
+- `external.rs` runs the editor. Do not use `Terminal::clear`: it asks for the cursor position and can fail.
+- `hangup.rs` ends the process when the terminal closes, because crossterm loops for ever.
+
+## Rules
+
+- On-screen text is English.
+- An error must reach the status line. It must not look like an empty list.
