@@ -7,4 +7,4 @@
 - [x] File operations with a trash, zoxide jump, folder sizes, auto refresh, saved settings
 - [x] MIT license, screenshot, chrono replaced by jiff
 - [x] Key configuration file, mark all, colors for size and date
-- [ ] First run of the GitHub Actions workflow, and release 0.2.0
+- [x] First run of the GitHub Actions workflow, and release 0.2.0

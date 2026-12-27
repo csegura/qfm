@@ -121,6 +121,8 @@ fn folder(path: &Path, show: Show) -> io::Result<Text<'static>> {
     }
     // In the C locale, `ls` shows each non-ASCII letter as `?`.
     command.env("LC_ALL", "C.UTF-8");
+    // Without `LS_COLORS`, `ls` gives no colors to a terminal type that it does not know.
+    command.env("TERM", "xterm-256color");
     let output = command.arg("--").arg(path).stdin(Stdio::null()).output();
     let Ok(output) = output else {
         return plain_folder(path, show);

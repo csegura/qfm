@@ -46,3 +46,4 @@
 - Color size by unit and date by age, so that large and new files stand out.
 - Refuse keys that a terminal sends as another key, because `ctrl+alt+m` ran Enter instead of the chosen action.
 - Remove the mark of an item that leaves the list, because the trash and move also took items that were hidden.
+- Give `ls` a known terminal type, because folder previews had no colors when `LS_COLORS` was not set.
