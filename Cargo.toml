@@ -1,13 +1,16 @@
 [package]
 name = "qfm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "Small terminal file manager"
+license = "MIT"
+repository = "https://github.com/csegura/qfm"
 
 [dependencies]
 ansi-to-tui = "9.0.0"
 anyhow = "1.0.105"
-chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico"] }
+jiff = "1.1.1"
 libc = "0.2.192"
 lscolors = { version = "0.21.0", default-features = false }
 nucleo-matcher = "0.3.1"

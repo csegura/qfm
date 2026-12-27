@@ -1,13 +1,18 @@
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use ratatui_image::picker::Picker;
 
 use crate::git;
-use crate::listing::{self, Entry, Kind, WalkSummary};
+use crate::jump;
+use crate::listing::{self, Entry, Kind, Show, WalkSummary};
+use crate::measure::{self, Total};
+use crate::ops::{self, Task};
 use crate::perms;
 use crate::preview::{self, Content, Target};
 use crate::search;
@@ -21,12 +26,23 @@ pub enum Event {
     Failed(String),
     Planned(u64, perms::Plan),
     Fixed(perms::Outcome),
+    Refreshed(Refresh),
+    Measured(u64, Vec<(PathBuf, Total)>),
+    Folders(u64, Result<Vec<Entry>, String>),
+    FilesDone(ops::Report),
 }
 
-/// Stops its walk or scan when it is dropped.
-pub struct Walk(Arc<AtomicBool>);
+/// The folder on screen, read again in the background.
+pub struct Refresh {
+    pub listing: u64,
+    pub folder: io::Result<listing::Folder>,
+    pub took: Duration,
+}
 
-impl Drop for Walk {
+/// Stops its task when it is dropped.
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Drop for Cancel {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -80,13 +96,59 @@ impl Workers {
         });
     }
 
-    pub fn plan_permissions(&self, id: u64, roots: Vec<PathBuf>) -> Walk {
+    pub fn refresh(&self, listing: u64, dir: &Path, show: Show) {
+        let (events, dir) = (self.events.clone(), dir.to_owned());
+        thread::spawn(move || {
+            let start = Instant::now();
+            let folder = listing::read_folder(&dir, show);
+            let _ = events.send(Event::Refreshed(Refresh {
+                listing,
+                folder,
+                took: start.elapsed(),
+            }));
+        });
+    }
+
+    pub fn measure(&self, id: u64, dirs: Vec<PathBuf>) -> Cancel {
+        let (events, cancel) = (self.events.clone(), Arc::new(AtomicBool::new(false)));
+        let stop = Arc::clone(&cancel);
+        thread::spawn(move || {
+            let totals = dirs
+                .into_iter()
+                .map(|dir| {
+                    let total = measure::total(&dir, &stop);
+                    (dir, total)
+                })
+                .collect();
+            let _ = events.send(Event::Measured(id, totals));
+        });
+        Cancel(cancel)
+    }
+
+    pub fn folders(&self, id: u64) {
+        let events = self.events.clone();
+        thread::spawn(move || {
+            let _ = events.send(Event::Folders(id, jump::folders()));
+        });
+    }
+
+    pub fn files(&self, task: Task, sources: Vec<PathBuf>, dir: &Path) -> Cancel {
+        let (events, cancel) = (self.events.clone(), Arc::new(AtomicBool::new(false)));
+        let (dir, stop) = (dir.to_owned(), Arc::clone(&cancel));
+        thread::spawn(move || {
+            let report = ops::run(task, &sources, &dir, &stop);
+            let _ = events.send(Event::FilesDone(report));
+        });
+        Cancel(cancel)
+    }
+
+    pub fn plan_permissions(&self, id: u64, roots: Vec<PathBuf>) -> Cancel {
         let cancel = Arc::new(AtomicBool::new(false));
         let (events, stop) = (self.events.clone(), Arc::clone(&cancel));
         thread::spawn(move || {
             let _ = events.send(Event::Planned(id, perms::plan(&roots, &stop)));
         });
-        Walk(cancel)
+        Cancel(cancel)
     }
 
     pub fn fix_permissions(&self, changes: Vec<perms::Change>) {
@@ -96,7 +158,7 @@ impl Workers {
         });
     }
 
-    pub fn walk(&self, id: u64, root: &Path, kind: Kind, hidden: bool) -> Walk {
+    pub fn walk(&self, id: u64, root: &Path, kind: Kind, hidden: bool) -> Cancel {
         let cancel = Arc::new(AtomicBool::new(false));
         let (events, root, stop) = (self.events.clone(), root.to_owned(), Arc::clone(&cancel));
         thread::spawn(move || {
@@ -105,7 +167,7 @@ impl Workers {
             });
             let _ = events.send(Event::WalkDone(id, summary));
         });
-        Walk(cancel)
+        Cancel(cancel)
     }
 
     pub fn search(

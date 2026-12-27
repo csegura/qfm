@@ -25,10 +25,54 @@ pub fn fuzzy(query: &str, entries: &[Entry]) -> Vec<usize> {
     scored.into_iter().map(|(_, index)| index).collect()
 }
 
+/// Finds which letters of a name matched, to show them on screen.
+pub struct Highlighter {
+    matcher: Matcher,
+    pattern: Pattern,
+}
+
+impl Highlighter {
+    pub fn new(query: &str) -> Self {
+        Self {
+            matcher: Matcher::new(Config::DEFAULT.match_paths()),
+            pattern: Pattern::parse(query, CaseMatching::Smart, Normalization::Smart),
+        }
+    }
+
+    /// Positions in `name`, counted in graphemes.
+    pub fn positions(&mut self, name: &str) -> Vec<u32> {
+        let mut buffer = Vec::new();
+        let mut found = Vec::new();
+        let name = Utf32Str::new(name, &mut buffer);
+        self.pattern.indices(name, &mut self.matcher, &mut found);
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_dollar_sign_selects_by_the_end_of_the_name() {
+        let root = Path::new("/r");
+        let entries: Vec<Entry> = ["app.log", "notes.long-page.txt", "photo.large_original.png"]
+            .iter()
+            .map(|n| Entry::new(root, root.join(n)))
+            .collect();
+        assert_eq!(fuzzy(".log", &entries).len(), 3);
+        assert_eq!(fuzzy(".log$", &entries), [0]);
+    }
+
+    #[test]
+    fn positions_count_graphemes() {
+        assert_eq!(Highlighter::new("mrs").positions("main.rs"), [0, 5, 6]);
+        assert_eq!(Highlighter::new("ab").positions("👩‍👩‍👧ab"), [1, 2]);
+        assert!(Highlighter::new("").positions("main.rs").is_empty());
+    }
 
     #[test]
     fn matches_scattered_letters_and_drops_the_rest() {

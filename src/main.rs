@@ -2,20 +2,26 @@ mod app;
 mod colors;
 mod confirm;
 mod desktop;
+mod dirs;
 mod external;
 mod filter;
 mod footer;
 mod git;
 mod hangup;
 mod help;
+mod jump;
 mod keys;
 mod listing;
+mod measure;
+mod ops;
 mod perms;
 mod picture;
 mod preview;
 mod search;
+mod state;
 mod text;
 mod theme;
+mod trash;
 mod ui;
 mod worker;
 
@@ -34,13 +40,16 @@ use ratatui::crossterm::event;
 use ratatui_image::picker::Picker;
 
 use app::{App, Effect};
+use state::State;
 use worker::{Event, Workers};
 
 const TICK: Duration = Duration::from_millis(50);
 const USAGE: &str = "Usage: qfm [DIR] [--cwd-file PATH]
+       qfm --print-keys
 
   DIR               folder to open (default: current folder)
   --cwd-file PATH   on Ctrl+X, write the current folder to PATH
+  --print-keys      print a file to change the keys with, and where to save it
   -h, --help        show this help
   -V, --version     show the version";
 
@@ -64,6 +73,10 @@ fn main() -> ExitCode {
             }
             Some("-V" | "--version") => {
                 println!("qfm {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            Some("--print-keys") => {
+                print!("{}", keys::template());
                 return ExitCode::SUCCESS;
             }
             Some("--cwd-file") => match input.next() {
@@ -99,8 +112,12 @@ fn run(args: &Args) -> io::Result<()> {
     std::fs::read_dir(&args.dir).map_err(|e| with_path(&args.dir, e))?;
     let stop = hangup::watch()?;
     let mut terminal = ratatui::try_init()?;
-    let outcome = session(&mut terminal, &args.dir, &stop);
+    let mut saved = Ok(());
+    let outcome = session(&mut terminal, &args.dir, &stop, &mut saved);
     ratatui::try_restore()?;
+    if let Err(e) = saved {
+        eprintln!("qfm: the settings were not saved: {e}");
+    }
     if let (Some(cwd), Some(file)) = (outcome?, &args.cwd_file) {
         std::fs::write(file, cwd.as_os_str().as_bytes())?;
     }
@@ -111,10 +128,30 @@ fn session(
     terminal: &mut DefaultTerminal,
     dir: &Path,
     stop: &AtomicBool,
+    saved: &mut io::Result<()>,
 ) -> io::Result<Option<PathBuf>> {
     let (workers, events) = Workers::new(image_picker());
-    let mut app = App::new(dir, workers).map_err(|e| with_path(dir, e))?;
-    event_loop(terminal, &mut app, &events, stop)
+    let file = state::file();
+    let loaded = file
+        .as_deref()
+        .map_or_else(|| Ok(State::default()), State::load);
+    let (state, problem) = match loaded {
+        Ok(state) => (state, None),
+        Err(e) => (
+            State::default(),
+            Some(format!("Cannot read the settings: {e}")),
+        ),
+    };
+    let mut app = App::new(dir, workers, state).map_err(|e| with_path(dir, e))?;
+    let (keymap, key_problem) = keys::load();
+    app.keys = keymap;
+    let problems: Vec<String> = [key_problem, problem].into_iter().flatten().collect();
+    app.message = (!problems.is_empty()).then(|| problems.join("; "));
+    let outcome = event_loop(terminal, &mut app, &events, stop);
+    if let Some(file) = &file {
+        *saved = app.into_state().save(file).map_err(|e| with_path(file, e));
+    }
+    outcome
 }
 
 /// Asks the terminal how it can show images. Without an answer, block characters are used.
@@ -142,6 +179,7 @@ fn event_loop(
             app.apply(event);
             dirty = true;
         }
+        app.tick();
         app.sync_preview();
         if app.repaint {
             terminal.backend_mut().clear()?;
@@ -160,7 +198,7 @@ fn event_loop(
         let event::Event::Key(key) = event::read()? else {
             continue;
         };
-        let Some(action) = keys::action(key) else {
+        let Some(action) = app.keys.action(key) else {
             continue;
         };
         match app.handle(action) {

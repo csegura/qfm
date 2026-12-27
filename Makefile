@@ -2,7 +2,7 @@
 export CARGO_TARGET_DIR ?= $(HOME)/.cache/cargo-target/qfm
 BIN_DIR ?= $(HOME)/.local/bin
 
-.PHONY: help build test test-tui lint install deb
+.PHONY: help build test test-tui lint install deb screenshot
 
 .DEFAULT_GOAL := help
 
@@ -27,3 +27,6 @@ install: build ## Copy qfm to ~/.local/bin
 
 deb: ## Build a Debian package with a static binary
 	bash packaging/build-deb.sh $(CARGO_TARGET_DIR)
+
+screenshot: build ## Draw docs/screenshot.svg from the real program
+	python3 tools/screenshot.py $(CARGO_TARGET_DIR)/release/qfm docs/screenshot.svg

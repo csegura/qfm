@@ -25,3 +25,24 @@
 - Show `?` or Alt+K in the footer, because some terminals keep F1.
 - Shorten the size and date columns in narrow lists, because they disappeared below 91 terminal columns with the preview open.
 - Publish the repository as public with one initial commit; strip local paths from the release binary.
+- Scroll the preview with Shift and the arrows too, because Windows Terminal and tmux keep Alt with the arrows.
+- Never replace an item in a file operation, and give a copy its name only when it is complete, so that no mistake or cancel loses data.
+- Write the trash code instead of using the `trash` crate, because that crate is unmaintained.
+- Look for folder changes by reading the folder again, because inotify does not see changes that Windows makes on `/mnt`.
+- Hide `.git` by default, because it was the first row of every repository.
+- Replace `chrono` with `jiff`, because `chrono` is unmaintained (RUSTSEC-2026-0543).
+- Show the help in two columns on wide screens, because the longer key list did not fit in 24 rows.
+- Run the terminal test scenarios at the same time, each with its own home folder.
+- Test the packaged binary in CI on amd64 and arm64, because it is the one that people install.
+- License the code under MIT.
+- Put the original in the trash after a move to another drive, because deleting it lost files that were added during the copy.
+- Refuse a yes when the question does not fit on the screen, because nobody could read what it was for.
+
+## 2026-12-27
+- Use one table for key names, defaults, help and messages, so that the screen shows the keys of the user's file.
+- Read keys from a simple `action = key` file instead of TOML, to avoid a dependency for one list.
+- Keep Enter, Esc and Backspace fixed, because a wrong file could otherwise leave a question without an answer.
+- Show the mark key in the footer and add Ctrl+A, because nobody could see how to select files.
+- Color size by unit and date by age, so that large and new files stand out.
+- Refuse keys that a terminal sends as another key, because `ctrl+alt+m` ran Enter instead of the chosen action.
+- Remove the mark of an item that leaves the list, because the trash and move also took items that were hidden.

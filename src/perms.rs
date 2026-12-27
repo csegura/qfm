@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use walkdir::WalkDir;
 
+use crate::listing::outermost;
+
 pub const LIMIT: usize = 50_000;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,14 +52,6 @@ pub fn plan(roots: &[PathBuf], cancel: &AtomicBool) -> Plan {
         }
     }
     plan
-}
-
-/// Drops the roots that are inside another one, so that nothing is counted twice.
-fn outermost(roots: &[PathBuf]) -> Vec<&PathBuf> {
-    let mut sorted: Vec<&PathBuf> = roots.iter().collect();
-    sorted.sort();
-    sorted.dedup_by(|inner, outer| inner.starts_with(outer));
-    sorted
 }
 
 enum Found {

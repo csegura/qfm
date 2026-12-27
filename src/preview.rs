@@ -9,7 +9,7 @@ use ratatui::text::Text;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::Protocol;
 
-use crate::listing::{self, Sort};
+use crate::listing::{self, Show, Sort};
 use crate::picture;
 use crate::text;
 
@@ -23,7 +23,7 @@ const BAT_MAX: u64 = 1024 * 1024;
 pub struct Target {
     pub path: std::path::PathBuf,
     pub line: Option<usize>,
-    pub hidden: bool,
+    pub show: Show,
     /// Show `stat` instead of the content.
     pub info: bool,
     /// Room for an image; zero for other files, so that a resize does not reload them.
@@ -81,7 +81,7 @@ fn stat(path: &Path) -> io::Result<Text<'static>> {
 fn build(target: &Target) -> io::Result<Text<'static>> {
     let meta = fs::metadata(&target.path)?;
     if meta.is_dir() {
-        return folder(&target.path, target.hidden);
+        return folder(&target.path, target.show);
     }
     // Opening a pipe or a device can block for ever.
     if !meta.is_file() {
@@ -104,7 +104,7 @@ fn build(target: &Target) -> io::Result<Text<'static>> {
 }
 
 /// Uses `ls`, so that the colors follow `LS_COLORS` like the shell does.
-fn folder(path: &Path, hidden: bool) -> io::Result<Text<'static>> {
+fn folder(path: &Path, show: Show) -> io::Result<Text<'static>> {
     let mut command = Command::new("ls");
     command.args([
         "-1p",
@@ -113,14 +113,17 @@ fn folder(path: &Path, hidden: bool) -> io::Result<Text<'static>> {
         "--hide-control-chars",
         "--group-directories-first",
     ]);
-    if hidden {
+    if show.hidden() {
         command.arg("-A");
+    }
+    if show != Show::All {
+        command.arg("--ignore=.git");
     }
     // In the C locale, `ls` shows each non-ASCII letter as `?`.
     command.env("LC_ALL", "C.UTF-8");
     let output = command.arg("--").arg(path).stdin(Stdio::null()).output();
     let Ok(output) = output else {
-        return plain_folder(path, hidden);
+        return plain_folder(path, show);
     };
     let mut text = output.stdout.into_text().map_err(io::Error::other)?;
     for span in text.lines.iter_mut().flat_map(|line| &mut line.spans) {
@@ -136,18 +139,18 @@ fn folder(path: &Path, hidden: bool) -> io::Result<Text<'static>> {
         let first = error.lines().next().unwrap_or("ls failed");
         text.lines.push(text::sanitize(first).into());
     } else if output.stdout.is_empty() {
-        let empty = if hidden {
-            "(empty folder)"
-        } else {
-            "(no visible files)"
+        let empty = match show {
+            Show::NoHidden => "(no visible files)",
+            Show::Hidden if path.join(".git").exists() => "(only .git)",
+            _ => "(empty folder)",
         };
         text = Text::raw(empty);
     }
     Ok(text)
 }
 
-fn plain_folder(path: &Path, hidden: bool) -> io::Result<Text<'static>> {
-    let mut entries = listing::read_folder(path, hidden)?.entries;
+fn plain_folder(path: &Path, show: Show) -> io::Result<Text<'static>> {
+    let mut entries = listing::read_folder(path, show)?.entries;
     Sort::Name.apply(&mut entries);
     let mut names: Vec<String> = entries
         .iter()
@@ -236,7 +239,7 @@ mod tests {
         let target = Target {
             path: path.to_owned(),
             line,
-            hidden: true,
+            show: Show::Hidden,
             info: false,
             area: Size::new(40, 20),
         };
@@ -289,7 +292,7 @@ mod tests {
         let target = |path: &Path| Target {
             path: path.to_owned(),
             line: None,
-            hidden: false,
+            show: Show::NoHidden,
             info: false,
             area: Size::ZERO,
         };
@@ -307,7 +310,7 @@ mod tests {
         let target = Target {
             path: tmp.path().to_owned(),
             line: None,
-            hidden: true,
+            show: Show::Hidden,
             info: true,
             area: Size::ZERO,
         };

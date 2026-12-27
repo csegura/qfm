@@ -1,6 +1,7 @@
 use std::time::SystemTime;
 
-use chrono::{DateTime, Datelike, Local};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -37,6 +38,21 @@ pub fn fit(text: &str, width: usize) -> String {
     out
 }
 
+/// Cuts the start, because the end of a path says more. Also returns how many letters are gone.
+pub fn keep_end(text: &str, width: usize) -> (String, usize) {
+    if text.width() <= width {
+        return (text.to_owned(), 0);
+    }
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    let mut used = 1;
+    let mut start = graphemes.len();
+    while start > 0 && used + graphemes[start - 1].width() <= width {
+        start -= 1;
+        used += graphemes[start].width();
+    }
+    (format!("…{}", graphemes[start..].concat()), start)
+}
+
 pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["K", "M", "G", "T"];
     if bytes < 1024 {
@@ -51,24 +67,34 @@ pub fn size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// `None` for a date outside the years that can be shown.
+fn local(time: SystemTime) -> Option<ZonedDateTime> {
+    let time = Timestamp::try_from(time).ok()?;
+    Some(time.to_zoned_datetime(TimeZone::system()))
+}
+
 pub fn date(time: Option<SystemTime>) -> String {
-    time.map_or_else(String::new, |time| {
-        DateTime::<Local>::from(time)
-            .format("%Y-%m-%d %H:%M")
-            .to_string()
+    time.and_then(local).map_or_else(String::new, |time| {
+        time.strftime("%Y-%m-%d %H:%M").to_string()
+    })
+}
+
+pub fn iso_date(time: SystemTime) -> String {
+    local(time).map_or_else(String::new, |time| {
+        time.strftime("%Y-%m-%dT%H:%M:%S").to_string()
     })
 }
 
 /// Like `ls`: month, day and time for this year, else the full day.
 pub fn short_date(time: Option<SystemTime>) -> String {
-    time.map_or_else(String::new, |time| {
-        let time = DateTime::<Local>::from(time);
-        let format = if time.year() == Local::now().year() {
+    time.and_then(local).map_or_else(String::new, |time| {
+        let this_year = local(SystemTime::now()).map(|now| now.year());
+        let format = if this_year == Some(time.year()) {
             "%m-%d %H:%M"
         } else {
             "%Y-%m-%d"
         };
-        time.format(format).to_string()
+        time.strftime(format).to_string()
     })
 }
 
@@ -83,6 +109,15 @@ mod tests {
             for width in 0..12 {
                 assert_eq!(fit(text, width).width(), width, "{text} at {width}");
             }
+        }
+    }
+
+    #[test]
+    fn keep_end_shows_the_end_of_a_path() {
+        assert_eq!(keep_end("/a/b/end", 5), ("…/end".into(), 4));
+        assert_eq!(keep_end("/a", 5), ("/a".into(), 0));
+        for width in 1..12 {
+            assert!(keep_end("/漢字/👩‍👩‍👧/x", width).0.width() <= width);
         }
     }
 

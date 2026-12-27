@@ -1,6 +1,9 @@
-use std::collections::BTreeSet;
+mod files;
+
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ratatui::layout::Size;
 use ratatui::widgets::ListState;
@@ -9,21 +12,31 @@ use crate::colors::Colors;
 use crate::desktop;
 use crate::filter;
 use crate::git;
-use crate::keys::Action;
-use crate::listing::{self, Entry, Kind, Sort, WALK_LIMIT};
+use crate::keys::{Action, Keymap};
+use crate::listing::{self, Entry, Kind, Show, Sort, WALK_LIMIT};
+use crate::measure::Total;
+use crate::ops::Task;
 use crate::perms::{self, Plan};
 use crate::picture;
 use crate::preview::{Content, Target};
 use crate::search::{self, Match, Search};
-use crate::worker::{Event, Walk, Workers};
+use crate::state::State;
+use crate::worker::{Cancel, Event, Refresh, Workers};
+
+pub use files::{Ask, Held, Running};
 
 const MIN_PATTERN: usize = 2;
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+/// A slow folder is read less often.
+const REFRESH_REST: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Browse,
     Recursive(Kind),
     Search,
+    /// The folders that zoxide knows.
+    Jump,
 }
 
 /// What the main loop must do after an action.
@@ -39,20 +52,35 @@ pub enum Effect {
 
 /// The steps of a permission fix.
 pub enum Fix {
-    Scanning { roots: Vec<PathBuf>, _scan: Walk },
+    Scanning { roots: Vec<PathBuf>, _scan: Cancel },
     Confirm { roots: Vec<PathBuf>, plan: Plan },
     Applying,
 }
 
 pub struct App {
-    /// Items chosen with Tab, for copy and for the permission fix.
+    /// Items chosen with Tab, for the actions on files.
     pub marked: BTreeSet<PathBuf>,
     pub fix: Option<Fix>,
     fix_job: u64,
+    pub ask: Option<Ask>,
+    /// The whole question is on screen, set while drawing.
+    pub question_shown: bool,
+    pub held: Option<Held>,
+    pub running: Option<Running>,
+    /// Folder sizes that were asked for. They go away when the folder changes.
+    pub totals: HashMap<PathBuf, Total>,
+    measuring: Option<Cancel>,
+    measure_job: u64,
+    /// Changes each time the folder is shown again, so that an old refresh is dropped.
+    listing: u64,
+    refreshing: bool,
+    next_refresh: Instant,
+    unreadable_folder: bool,
+    state: State,
     pub dir: PathBuf,
     pub mode: Mode,
     pub query: String,
-    pub hidden: bool,
+    pub show: Show,
     pub sort: Sort,
     pub entries: Vec<Entry>,
     pub visible: Vec<usize>,
@@ -81,24 +109,36 @@ pub struct App {
     /// Confirmation of the last action.
     pub done: Option<String>,
     pub colors: Colors,
+    pub keys: Keymap,
     workers: Workers,
     previewed: Option<Target>,
-    walk: Option<Walk>,
+    walk: Option<Cancel>,
     search: Option<Search>,
     job: u64,
 }
 
 impl App {
-    pub fn new(dir: &Path, workers: Workers) -> io::Result<Self> {
+    pub fn new(dir: &Path, workers: Workers, state: State) -> io::Result<Self> {
         let mut app = Self {
             marked: BTreeSet::new(),
             fix: None,
             fix_job: 0,
+            ask: None,
+            question_shown: false,
+            held: None,
+            running: None,
+            totals: HashMap::new(),
+            measuring: None,
+            measure_job: 0,
+            listing: 0,
+            refreshing: false,
+            next_refresh: Instant::now() + REFRESH_EVERY,
+            unreadable_folder: false,
             dir: PathBuf::new(),
             mode: Mode::Browse,
             query: String::new(),
-            hidden: true,
-            sort: Sort::Name,
+            show: state.show,
+            sort: state.sort,
             entries: Vec::new(),
             visible: Vec::new(),
             matches: Vec::new(),
@@ -106,7 +146,7 @@ impl App {
             page: 10,
             git: None,
             preview: Content::default(),
-            preview_on: true,
+            preview_on: state.preview,
             info: false,
             help: None,
             preview_area: Size::ZERO,
@@ -118,29 +158,105 @@ impl App {
             git_error: None,
             done: None,
             colors: Colors::from_env(),
+            keys: Keymap::default(),
             workers,
             previewed: None,
             walk: None,
             search: None,
             job: 0,
+            state,
         };
         app.enter(dir.canonicalize()?, None)?;
         Ok(app)
     }
 
+    /// What to remember for the next session.
+    pub fn into_state(mut self) -> State {
+        self.remember_cursor();
+        self.state.sort = self.sort;
+        self.state.show = self.show;
+        self.state.preview = self.preview_on;
+        self.state
+    }
+
+    fn remember_cursor(&mut self) {
+        if self.mode == Mode::Browse
+            && let Some(name) = self.selected_entry().map(|e| e.name.clone())
+        {
+            self.state.remember(&self.dir, &name);
+        }
+    }
+
+    /// Runs often. It looks for changes of the folder on disk.
+    pub fn tick(&mut self) {
+        if self.mode == Mode::Browse && !self.refreshing && Instant::now() >= self.next_refresh {
+            self.refreshing = true;
+            self.workers.refresh(self.listing, &self.dir, self.show);
+        }
+    }
+
+    fn refreshed(&mut self, refresh: Refresh) {
+        self.refreshing = false;
+        self.next_refresh = Instant::now() + REFRESH_EVERY.max(refresh.took * REFRESH_REST);
+        if refresh.listing != self.listing || self.mode != Mode::Browse {
+            return;
+        }
+        let mut folder = match refresh.folder {
+            Ok(folder) => folder,
+            Err(e) => {
+                self.unreadable_folder = true;
+                self.notice = Some(format!("Cannot read folder: {e}"));
+                return;
+            }
+        };
+        self.sort.apply(&mut folder.entries);
+        let same = folder.entries.len() == self.entries.len()
+            && folder
+                .entries
+                .iter()
+                .zip(&self.entries)
+                .all(|(new, old)| new.is_unchanged(old));
+        if same && !self.unreadable_folder {
+            return;
+        }
+        let keep = self.selected_path();
+        let selected = self.selected_entry().cloned();
+        self.show(folder, keep.as_deref());
+        if let (Some(old), Some(new)) = (selected, self.selected_entry())
+            && !new.is_unchanged(&old)
+        {
+            self.previewed = None;
+        }
+        self.workers.git(&self.dir);
+    }
+
     pub fn handle(&mut self, action: Action) -> Effect {
         self.message = None;
         self.done = None;
+        if matches!(action, Action::Quit | Action::ChangeDir) && self.refuse_while_running() {
+            return Effect::None;
+        }
         if self.help.is_some() {
             return self.handle_in_help(action);
         }
         if self.fix.is_some() {
             return self.handle_in_fix(action);
         }
+        if self.ask.is_some() {
+            return self.handle_in_ask(action);
+        }
         match action {
             Action::Help => self.show_help(true),
             Action::Mark => self.toggle_mark(),
+            Action::MarkAll => self.mark_all(),
             Action::FixPermissions => self.plan_fix(),
+            Action::New => self.ask_new(),
+            Action::Rename => self.ask_rename(),
+            Action::HoldCopy => self.hold(Task::Copy),
+            Action::HoldMove => self.hold(Task::Move),
+            Action::Put => self.put_held(),
+            Action::Trash => self.ask_trash(),
+            Action::Measure => self.measure(),
             // `?` also opens the help, unless it is part of a filter or a search.
             Action::Type('?') if self.question_mark_is_help() => {
                 self.show_help(true);
@@ -163,7 +279,7 @@ impl App {
             }
             Action::First => self.select(0),
             Action::Last => self.select(usize::MAX),
-            Action::Open => return self.open(),
+            Action::Open | Action::Into => return self.open(),
             Action::Parent => self.parent(),
             Action::Edit => return self.edit(),
             Action::ChangeDir => {
@@ -180,6 +296,11 @@ impl App {
                 self.marked.clear();
                 self.start_search_mode();
             }
+            Action::Jump => {
+                self.marked.clear();
+                self.query.clear();
+                self.list_jumps();
+            }
             Action::Launch => return Effect::Open(self.current_path()),
             Action::CopyPath => return self.copy(false),
             Action::CopyWindowsPath => return self.copy(true),
@@ -187,7 +308,11 @@ impl App {
             Action::ToggleInfo => self.info = !self.info,
             Action::TogglePreview => self.toggle_preview(),
             Action::ToggleHidden => {
-                self.hidden = !self.hidden;
+                self.show = self.show.next();
+                // The new long list is not complete yet, so its marks cannot be checked.
+                if self.mode != Mode::Browse {
+                    self.marked.clear();
+                }
                 self.reload();
             }
             Action::NextSort => self.resort(),
@@ -211,6 +336,19 @@ impl App {
             Event::Failed(message) => self.message = Some(message),
             Event::Planned(id, plan) if id == self.fix_job => self.planned(plan),
             Event::Fixed(outcome) => self.fixed(outcome),
+            Event::FilesDone(report) => self.files_done(report),
+            Event::Refreshed(refresh) => self.refreshed(refresh),
+            Event::Measured(id, totals) if id == self.measure_job => self.measured(totals),
+            Event::Folders(id, result) if id == self.job => {
+                self.busy = false;
+                match result {
+                    Ok(folders) => {
+                        self.entries = folders;
+                        self.refilter(None);
+                    }
+                    Err(e) => self.notice = Some(e),
+                }
+            }
             Event::Walked(id, batch) if id == self.job => {
                 let keep = self.selected_path();
                 self.entries.extend(batch);
@@ -240,7 +378,10 @@ impl App {
                 }
             },
             Event::Git(dir, result) if dir == self.dir => match result {
-                Ok(status) => self.git = status,
+                Ok(status) => {
+                    self.git = status;
+                    self.git_error = None;
+                }
                 Err(e) => self.git_error = Some(e),
             },
             Event::Preview(target, content) if Some(&target) == self.previewed.as_ref() => {
@@ -287,6 +428,7 @@ impl App {
             }
             Mode::Recursive(kind) => self.list_recursive(kind),
             Mode::Search => self.run_search(),
+            Mode::Jump => self.list_jumps(),
         }
     }
 
@@ -357,7 +499,7 @@ impl App {
         Some(Target {
             path,
             line,
-            hidden: self.hidden,
+            show: self.show,
             info: self.info,
             area,
         })
@@ -378,10 +520,44 @@ impl App {
         Effect::Copy { paths, windows }
     }
 
-    fn toggle_mark(&mut self) {
-        // The rows of a search are matches, not the entries of the folder list.
+    /// The rows of a search are matches, not the entries of the folder list.
+    fn can_mark(&mut self) -> bool {
         if self.mode == Mode::Search {
             self.message = Some("Marking is not available in content search".into());
+        }
+        self.mode != Mode::Search
+    }
+
+    /// Marks the rows that the filter shows, or takes their marks away when all have one.
+    fn mark_all(&mut self) {
+        if !self.can_mark() {
+            return;
+        }
+        let shown: Vec<PathBuf> = self
+            .visible
+            .iter()
+            .map(|&i| self.entries[i].path.clone())
+            .collect();
+        if shown.iter().all(|path| self.marked.contains(path)) {
+            for path in &shown {
+                self.marked.remove(path);
+            }
+        } else {
+            self.marked.extend(shown);
+        }
+    }
+
+    /// Marked items that the filter hides.
+    pub fn marked_out_of_sight(&self) -> usize {
+        if self.marked.is_empty() {
+            return 0;
+        }
+        let shown = self.visible.iter().map(|&i| &self.entries[i].path);
+        self.marked.len() - shown.filter(|path| self.marked.contains(*path)).count()
+    }
+
+    fn toggle_mark(&mut self) {
+        if !self.can_mark() {
             return;
         }
         let Some(path) = self.selected_path() else {
@@ -393,8 +569,72 @@ impl App {
         self.select(self.position() + 1);
     }
 
+    /// Adds up the marked folders, or else the one under the cursor.
+    fn measure(&mut self) {
+        let chosen =
+            |e: &&Entry| e.is_dir && (self.marked.contains(&e.path) || self.marked.is_empty());
+        let dirs: Vec<PathBuf> = if self.mode == Mode::Search {
+            Vec::new()
+        } else if self.marked.is_empty() {
+            self.selected_entry()
+                .into_iter()
+                .filter(chosen)
+                .map(|e| e.path.clone())
+                .collect()
+        } else {
+            let marked = self.entries.iter().filter(chosen);
+            marked.map(|e| e.path.clone()).collect()
+        };
+        if dirs.is_empty() {
+            self.message = Some("Select a folder to see its size".into());
+            return;
+        }
+        self.measure_job += 1;
+        self.measuring = Some(self.workers.measure(self.measure_job, dirs));
+    }
+
+    fn measured(&mut self, totals: Vec<(PathBuf, Total)>) {
+        self.measuring = None;
+        let unreadable: usize = totals.iter().map(|(_, total)| total.unreadable).sum();
+        let sum = Total {
+            bytes: totals.iter().map(|(_, total)| total.bytes).sum(),
+            unreadable,
+        };
+        if unreadable > 0 {
+            self.message = Some(format!(
+                "{unreadable} items could not be read; the size is more than {}",
+                sum.label()
+            ));
+        } else {
+            self.done = Some(format!("{} in {} folders", sum.label(), totals.len()));
+        }
+        self.totals.extend(totals);
+    }
+
+    pub fn is_measuring(&self) -> bool {
+        self.measuring.is_some()
+    }
+
+    fn stop_measuring(&mut self) {
+        self.measure_job += 1;
+        self.measuring = None;
+    }
+
+    fn list_jumps(&mut self) {
+        self.remember_cursor();
+        self.stop_jobs();
+        self.mode = Mode::Jump;
+        self.entries.clear();
+        self.refilter(None);
+        self.busy = true;
+        self.workers.folders(self.job);
+    }
+
     /// Works on the marked items, or else on the one under the cursor.
     fn plan_fix(&mut self) {
+        if self.refuse_while_running() {
+            return;
+        }
         let roots: Vec<PathBuf> = if self.marked.is_empty() {
             self.selected_target()
                 .map(|target| target.path)
@@ -433,7 +673,19 @@ impl App {
         }
     }
 
+    /// A yes counts only when the user could read what it is for.
+    fn is_unread_yes(&mut self, action: Action) -> bool {
+        let unread = matches!(action, Action::Type('y' | 'Y')) && !self.question_shown;
+        if unread {
+            self.message = Some("Make the terminal larger to see the whole question".into());
+        }
+        unread
+    }
+
     fn handle_in_fix(&mut self, action: Action) -> Effect {
+        if matches!(self.fix, Some(Fix::Confirm { .. })) && self.is_unread_yes(action) {
+            return Effect::None;
+        }
         match (&self.fix, action) {
             (Some(Fix::Applying), _) => {
                 self.message = Some("Wait until the permissions are changed".into());
@@ -458,8 +710,19 @@ impl App {
 
     fn set_fix(&mut self, fix: Option<Fix>) {
         self.fix = fix;
-        // An image is not part of the cell grid, so the screen is cleared.
+        self.popup_changed();
+    }
+
+    /// An image is not part of the cell grid, so the screen is cleared.
+    fn popup_changed(&mut self) {
         self.repaint |= matches!(self.preview, Content::Image { .. });
+    }
+
+    /// A graphics protocol would draw the image over the popup.
+    pub fn has_popup(&self) -> bool {
+        self.help.is_some()
+            || matches!(self.fix, Some(Fix::Confirm { .. }))
+            || matches!(self.ask, Some(Ask::Trash(_)))
     }
 
     fn fixed(&mut self, outcome: perms::Outcome) {
@@ -486,28 +749,50 @@ impl App {
         self.list.select(last.map(|last| row.min(last)));
     }
 
+    fn select_path(&mut self, path: &Path) {
+        let row = self
+            .visible
+            .iter()
+            .position(|&i| self.entries[i].path == path);
+        if let Some(row) = row {
+            self.select(row);
+        }
+    }
+
     /// Shows `dir`. On failure the current folder stays on screen.
     fn enter(&mut self, dir: PathBuf, select: Option<&Path>) -> io::Result<()> {
-        let folder = listing::read_folder(&dir, self.hidden)?;
+        let folder = listing::read_folder(&dir, self.show)?;
+        self.remember_cursor();
         self.stop_jobs();
+        self.stop_measuring();
         self.marked.clear();
         self.dir = dir;
         self.mode = Mode::Browse;
         self.query.clear();
         self.refresh_git();
-        self.show(folder, select);
+        let remembered = self.state.cursor(&self.dir);
+        self.list.select(None);
+        self.show(folder, select.or(remembered.as_deref()));
         Ok(())
     }
 
     fn load(&mut self, select: Option<&Path>) -> io::Result<()> {
-        let folder = listing::read_folder(&self.dir, self.hidden)?;
+        let folder = listing::read_folder(&self.dir, self.show)?;
         self.show(folder, select);
         Ok(())
     }
 
     fn show(&mut self, folder: listing::Folder, select: Option<&Path>) {
+        self.listing += 1;
+        self.unreadable_folder = false;
+        self.totals.clear();
         self.entries = folder.entries;
         self.sort.apply(&mut self.entries);
+        // An item that left the list loses its mark, so that no action works on it unseen.
+        if !self.marked.is_empty() {
+            let listed: BTreeSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
+            self.marked.retain(|path| listed.contains(path));
+        }
         self.refilter(select);
         self.notice = None;
         self.report_unreadable(folder.unreadable);
@@ -521,12 +806,11 @@ impl App {
 
     fn refilter(&mut self, select: Option<&Path>) {
         self.visible = filter::fuzzy(&self.query, &self.entries);
-        let row = select.and_then(|path| {
-            self.visible
-                .iter()
-                .position(|&i| self.entries[i].path == path)
-        });
-        self.select(row.unwrap_or(0));
+        // When the item is gone, the cursor stays on its row.
+        self.select(select.map_or(0, |_| self.position()));
+        if let Some(path) = select {
+            self.select_path(path);
+        }
     }
 
     fn query_changed(&mut self) {
@@ -590,8 +874,7 @@ impl App {
 
     fn show_help(&mut self, open: bool) {
         self.help = open.then_some(0);
-        // An image is not part of the cell grid, so the screen is cleared.
-        self.repaint |= matches!(self.preview, Content::Image { .. });
+        self.popup_changed();
     }
 
     /// The popup takes all keys: the arrows scroll it, and any other key closes it.
@@ -616,7 +899,12 @@ impl App {
     }
 
     fn back(&mut self) -> Effect {
-        if self.info {
+        if self.running.is_some() {
+            // The report comes when the task has stopped.
+            self.cancel_running();
+        } else if self.measuring.is_some() {
+            self.stop_measuring();
+        } else if self.info {
             self.info = false;
         } else if !self.marked.is_empty() {
             self.marked.clear();
@@ -625,6 +913,8 @@ impl App {
         } else if !self.query.is_empty() {
             self.query.clear();
             self.refilter(None);
+        } else if self.held.take().is_some() {
+            self.done = Some("Nothing was copied or moved".into());
         } else {
             return Effect::Quit { cwd: None };
         }
@@ -639,21 +929,29 @@ impl App {
         self.entries.clear();
         self.visible.clear();
         self.reload();
+        if let Some(path) = self.state.cursor(&self.dir) {
+            self.select_path(&path);
+        }
     }
 
     fn list_recursive(&mut self, kind: Kind) {
+        self.remember_cursor();
         self.stop_jobs();
-        if self.mode == Mode::Search {
+        if matches!(self.mode, Mode::Search | Mode::Jump) {
             self.query.clear();
         }
         self.mode = Mode::Recursive(kind);
         self.entries.clear();
         self.refilter(None);
         self.busy = true;
-        self.walk = Some(self.workers.walk(self.job, &self.dir, kind, self.hidden));
+        self.walk = Some(
+            self.workers
+                .walk(self.job, &self.dir, kind, self.show.hidden()),
+        );
     }
 
     fn start_search_mode(&mut self) {
+        self.remember_cursor();
         self.stop_jobs();
         self.mode = Mode::Search;
         self.query.clear();
@@ -669,7 +967,7 @@ impl App {
         }
         match self
             .workers
-            .search(self.job, &self.dir, &self.query, self.hidden)
+            .search(self.job, &self.dir, &self.query, self.show.hidden())
         {
             Ok(search) => {
                 self.search = Some(search);
@@ -680,8 +978,8 @@ impl App {
     }
 
     fn resort(&mut self) {
-        // Search results keep the order of `rg`.
-        if self.mode == Mode::Search {
+        // These lists keep the order of `rg` and `zoxide`.
+        if matches!(self.mode, Mode::Search | Mode::Jump) {
             return;
         }
         self.sort = self.sort.next();
@@ -694,19 +992,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::mpsc::Receiver;
 
     use ratatui_image::picker::Picker;
 
     use super::*;
 
-    fn app() -> (tempfile::TempDir, App) {
+    pub(super) fn app() -> (tempfile::TempDir, App) {
+        let (tmp, app, _) = app_with_events();
+        (tmp, app)
+    }
+
+    pub(super) fn app_with_events() -> (tempfile::TempDir, App, Receiver<Event>) {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir(tmp.path().join("sub")).unwrap();
         fs::write(tmp.path().join("sub/inner.txt"), "x").unwrap();
         fs::write(tmp.path().join("a.txt"), "x").unwrap();
-        let (workers, _) = Workers::new(Picker::halfblocks());
-        let app = App::new(tmp.path(), workers).unwrap();
-        (tmp, app)
+        let (workers, events) = Workers::new(Picker::halfblocks());
+        let app = App::new(tmp.path(), workers, State::default()).unwrap();
+        (tmp, app, events)
     }
 
     fn selected(app: &App) -> &str {
@@ -787,6 +1091,30 @@ mod tests {
     }
 
     #[test]
+    fn mark_all_follows_the_filter_and_toggles() {
+        let (_tmp, mut app) = app();
+        app.handle(Action::MarkAll);
+        assert_eq!(app.marked.len(), 2);
+        app.handle(Action::MarkAll);
+        assert!(app.marked.is_empty());
+        app.handle(Action::Type('a'));
+        app.handle(Action::MarkAll);
+        assert_eq!(app.marked, BTreeSet::from([app.dir.join("a.txt")]));
+    }
+
+    #[test]
+    fn hidden_items_lose_their_mark_and_filtered_ones_are_counted() {
+        let (tmp, mut app) = app();
+        fs::write(tmp.path().join(".hid"), "").unwrap();
+        app.reload();
+        app.handle(Action::MarkAll);
+        app.handle(Action::ToggleHidden);
+        assert_eq!((app.marked.len(), app.marked_out_of_sight()), (2, 0));
+        app.handle(Action::Type('a'));
+        assert_eq!((app.marked.len(), app.marked_out_of_sight()), (2, 1));
+    }
+
+    #[test]
     fn marks_choose_the_paths_to_copy() {
         let (_tmp, mut app) = app();
         app.handle(Action::Mark);
@@ -821,6 +1149,63 @@ mod tests {
         assert_eq!(app.message.as_deref(), Some("editor failed"));
         app.handle(Action::Move(1));
         assert_eq!(app.notice.as_deref(), Some("1 items could not be read"));
+    }
+
+    #[test]
+    fn a_change_on_disk_shows_and_keeps_the_cursor_and_the_marks() {
+        let (tmp, mut app, events) = app_with_events();
+        app.handle(Action::Mark);
+        fs::write(tmp.path().join("0-first.txt"), "").unwrap();
+        app.next_refresh = Instant::now();
+        app.tick();
+        while app.refreshing {
+            app.apply(events.recv().unwrap());
+        }
+        assert_eq!((app.row_count(), selected(&app)), (3, "a.txt"));
+        assert_eq!(app.marked.len(), 1);
+        fs::remove_file(tmp.path().join("a.txt")).unwrap();
+        app.reload();
+        assert_eq!(selected(&app), "0-first.txt", "the cursor keeps its row");
+    }
+
+    #[test]
+    fn an_old_refresh_does_not_undo_a_newer_list() {
+        let (_tmp, mut app) = app();
+        let old = Refresh {
+            listing: app.listing,
+            folder: Ok(listing::Folder {
+                entries: Vec::new(),
+                unreadable: 0,
+            }),
+            took: Duration::ZERO,
+        };
+        app.reload();
+        app.apply(Event::Refreshed(old));
+        assert_eq!(app.row_count(), 2);
+    }
+
+    #[test]
+    fn folders_remember_their_cursor() {
+        let (tmp, mut app) = app();
+        app.handle(Action::Last);
+        app.handle(Action::NextSort);
+        app.handle(Action::ListFiles);
+        let (workers, _) = Workers::new(Picker::halfblocks());
+        let app = App::new(tmp.path(), workers, app.into_state()).unwrap();
+        assert_eq!((selected(&app), app.sort), ("a.txt", Sort::Size));
+    }
+
+    #[test]
+    fn measures_the_folder_under_the_cursor() {
+        let (_tmp, mut app, events) = app_with_events();
+        app.handle(Action::Measure);
+        while app.is_measuring() {
+            app.apply(events.recv().unwrap());
+        }
+        assert_eq!(app.totals[&app.dir.join("sub")].bytes, 1);
+        app.handle(Action::Last);
+        app.handle(Action::Measure);
+        assert!(app.message.is_some() && !app.is_measuring());
     }
 
     #[test]

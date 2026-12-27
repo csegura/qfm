@@ -10,18 +10,26 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Fix, Mode};
+use crate::keys::Action;
 use crate::listing::{Entry, Kind};
+use crate::ops::Task;
 use crate::{text, theme};
 
+const MARK_HINT_FROM_WIDTH: u16 = 100;
+
 pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
-    // Some terminals keep F1 for themselves, so the bar names a key that always arrives.
-    let hint = if app.question_mark_is_help() {
-        " ? help "
+    let help = if app.question_mark_is_help() {
+        "?".to_owned()
     } else {
-        " Alt+k help "
+        app.keys.label(Action::Help)
     };
+    let mut hint = format!(" {help} help ");
+    if area.width >= MARK_HINT_FROM_WIDTH && app.mode != Mode::Search {
+        hint.insert_str(0, &format!(" {} mark ", app.keys.label(Action::Mark)));
+    }
+    let room = Line::raw(&hint).width() as u16;
     let [left, right] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(hint.len() as u16)]).areas(area);
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(room)]).areas(area);
     let bar = Style::new().bg(theme::BAR);
     frame.render_widget(
         Paragraph::new(status_line(app, usize::from(left.width))).style(bar),
@@ -33,10 +41,11 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
 
 fn status_line(app: &App, width: usize) -> Line<'static> {
     let (mode, color) = match app.mode {
-        Mode::Browse => ("BROWSE", Color::Blue),
+        Mode::Browse => ("BROWSE", theme::ACCENT),
         Mode::Recursive(Kind::Dirs) => ("FOLDERS", Color::Yellow),
         Mode::Recursive(Kind::Files) => ("FILES", Color::Green),
         Mode::Search => ("SEARCH", Color::Magenta),
+        Mode::Jump => ("JUMP", Color::Cyan),
     };
     let row = app.list.selected().map_or(0, |row| row + 1);
     let mut spans = vec![
@@ -54,20 +63,27 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     ];
     if !app.marked.is_empty() {
         spans.push(Span::styled(
-            format!(" {} marked ", app.marked.len()),
+            match app.marked_out_of_sight() {
+                0 => format!(" {} marked ", app.marked.len()),
+                hidden => format!(" {} marked, {hidden} not shown ", app.marked.len()),
+            },
             Style::new().fg(Color::Black).bg(theme::MARKED),
         ));
     }
-    match app.fix {
-        Some(Fix::Scanning { .. }) => {
-            spans.push(warning("Checking permissions... Esc cancels"));
-            return Line::from(spans);
-        }
-        Some(Fix::Applying) if app.message.is_none() => {
-            spans.push(warning("Changing permissions..."));
-            return Line::from(spans);
-        }
-        _ => {}
+    if let Some(held) = &app.held {
+        let verb = if held.task == Task::Move {
+            "move"
+        } else {
+            "copy"
+        };
+        spans.push(Span::styled(
+            format!(" {} to {verb} ", held.paths.len()),
+            Style::new().fg(Color::Black).bg(theme::ACCENT),
+        ));
+    }
+    if let Some(work) = working(app).filter(|_| app.message.is_none()) {
+        spans.push(warning(&work));
+        return Line::from(spans);
     }
     let lasting: Vec<&str> = [&app.notice, &app.git_error]
         .into_iter()
@@ -93,6 +109,17 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
         ));
     }
     Line::from(spans)
+}
+
+/// What runs in the background.
+fn working(app: &App) -> Option<String> {
+    match (&app.fix, &app.running) {
+        (Some(Fix::Scanning { .. }), _) => Some("Checking permissions... Esc cancels".into()),
+        (Some(Fix::Applying), _) => Some("Changing permissions...".into()),
+        (_, Some(running)) => Some(format!("{}... Esc cancels", running.task.working())),
+        _ if app.is_measuring() => Some("Adding up sizes... Esc cancels".into()),
+        _ => None,
+    }
 }
 
 fn warning(message: &str) -> Span<'static> {

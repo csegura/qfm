@@ -4,4 +4,7 @@
 - [x] List colors, open and copy, VS Code, stat, preview toggle, key popup, private GitHub repository
 - [ ] Try Ctrl+O, Ctrl+Y and Alt+C with the real Windows applications
 - [x] Multi-select, permission fix, fixed colors, Debian package, release 0.1.0
-- [ ] File operations (create, rename, copy, move, delete): not requested yet
+- [x] File operations with a trash, zoxide jump, folder sizes, auto refresh, saved settings
+- [x] MIT license, screenshot, chrono replaced by jiff
+- [x] Key configuration file, mark all, colors for size and date
+- [ ] First run of the GitHub Actions workflow, and release 0.2.0

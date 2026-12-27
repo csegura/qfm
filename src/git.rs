@@ -134,6 +134,8 @@ pub fn status(dir: &Path) -> Result<Option<Status>, String> {
 
 fn run(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
+        // Without this, `git status` can write to `.git`, which looks like a change.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)

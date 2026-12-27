@@ -1,4 +1,7 @@
-"""Drives the real binary in a PTY. Usage: python3 tests/tui_test.py PATH_TO_QFM"""
+"""Drives the real binary in a PTY. Usage: python3 tests/tui_test.py PATH_TO_QFM [SCENARIO...]
+
+The scenarios run at the same time, each with its own files, home folder and settings.
+"""
 
 import os
 import shutil
@@ -7,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ProcessPoolExecutor
+from inspect import signature
 from pathlib import Path
 
 import pexpect
@@ -14,7 +19,9 @@ import pyte
 
 QFM = os.path.abspath(sys.argv[1])
 COLS, ROWS = 120, 24
-ESC, ENTER, LEFT, DOWN, END = "\x1b", "\r", "\x1b[D", "\x1b[B", "\x1b[F"
+ESC, ENTER, LEFT, DOWN, DELETE = "\x1b", "\r", "\x1b[D", "\x1b[B", "\x1b[3~"
+SHIFT_UP, SHIFT_DOWN = "\x1b[1;2A", "\x1b[1;2B"
+ENV = {}
 
 
 def ctrl(letter):
@@ -93,7 +100,7 @@ def browse(root):
     t = Terminal(root)
     t.see("sub/", "alpha.txt", "big.bin", ".secret", "git: trunk")
     t.wait(lambda s: "M alpha.txt" in s and "? big.bin" in s, "git marks")
-    t.send(DOWN)
+    assert ".git/" not in t.text()
     t.see("deeper/")  # preview of a folder
     t.send(DOWN)
     t.send(DOWN)
@@ -102,7 +109,9 @@ def browse(root):
     t.gone(".secret")
     t.see("no hidden")
     t.send("\x1bh")
-    t.see(".secret")
+    t.see(".secret", ".git/", "with .git")
+    t.send("\x1bh")
+    t.gone(".git/")
     t.send(ctrl("s"))
     t.see("sort: size")
     t.wait(lambda s: s.index("big.bin") < s.index("alpha.txt"), "size order")
@@ -119,7 +128,6 @@ def navigate_and_change_dir(root, out):
     target = out / "cwd"
     t = Terminal(root, "--cwd-file", str(target))
     t.see("sub/")
-    t.send(DOWN)
     t.send(ENTER)
     t.see("inner.txt", "deeper/")
     t.send(LEFT)
@@ -336,26 +344,231 @@ def terminal_loss_ends_the_process(root):
         t.child.terminated = True
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    base = Path(tmp).resolve()
-    tree, scratch, home = base / "tree", base / "scratch", base / "home"
-    for folder in (tree, scratch, home):
-        folder.mkdir()
-    ENV = {**os.environ, "HOME": str(home), "TERM": "xterm-256color", "LC_ALL": "C.UTF-8"}
-    make_tree(tree)
-    try:
-        browse(tree)
-        navigate_and_change_dir(tree, scratch)
-        quit_writes_nothing(tree, scratch)
-        recursive_lists(tree)
-        search_and_edit(tree, scratch)
-        missing_tools_are_reported(tree, scratch)
-        image_preview(tree)
-        open_and_copy(tree, scratch)
-        info_preview_and_code(tree, scratch)
-        mark_and_fix_permissions(tree)
-        bad_start(tree)
-        terminal_loss_ends_the_process(tree)
-    finally:
-        shutil.rmtree(tree, ignore_errors=True)
-print("TUI tests passed")
+def scroll_preview(root):
+    (root / "long.txt").write_text("".join(f"row {i}\n" for i in range(200)))
+    t = Terminal(root)
+    t.see("sub/")
+    t.send("long")
+    t.see("row 0")
+    t.send(SHIFT_DOWN)
+    t.gone("row 0")
+    t.see("row 15")
+    t.send(SHIFT_UP)
+    t.see("row 0")
+    t.send("\x1b[1;3B")
+    t.gone("row 0")
+    t.send("\x1b[1;3A")
+    t.see("row 0")
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+
+
+def change_files(root):
+    trash = Path(ENV["XDG_DATA_HOME"]) / "Trash"
+    t = Terminal(root)
+    t.see("sub/")
+    t.send(ctrl("n"))
+    t.see("New (end with")
+    t.send("made/" + ENTER)
+    t.see("Created made")
+    assert (root / "made").is_dir()
+    t.send(ctrl("n") + "note?" + ENTER)
+    t.see("Created note?")
+    t.send("\x1br")
+    t.see("Rename to> note?")
+    t.send("\x7f2" + ENTER)
+    t.see("Renamed to note2")
+    t.send("\x1bw")
+    t.see("1 to copy")
+    t.send("made" + ENTER)
+    t.see("nothing to show")
+    t.send("\x1bv")
+    t.see("Copied 1 items")
+    t.send("\x1bv")
+    t.see("First press")
+    assert (root / "made/note2").is_file() and (root / "note2").is_file()
+    t.send(DELETE)
+    t.see("to the trash?", "made/note2")
+    t.send("n")
+    t.gone("to the trash?")
+    assert (root / "made/note2").exists()
+    t.send(DELETE + "y")
+    t.see("Moved to the trash: 1 items")
+    assert not (root / "made/note2").exists() and (trash / "files/note2").exists()
+    t.send(LEFT)
+    t.see("note2")
+    t.send("note2")
+    t.send("\x1bx")
+    t.see("1 to move")
+    t.send(ESC)
+    t.send("made" + ENTER)
+    t.see("nothing to show")
+    t.send("\x1bv")
+    t.see("Moved 1 items")
+    assert (root / "made/note2").exists() and not (root / "note2").exists()
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+
+
+def move_to_another_drive(root, out):
+    memory = Path("/dev/shm")
+    if not memory.is_dir() or memory.stat().st_dev == root.stat().st_dev:
+        print("SKIPPED move_to_another_drive: no second drive")
+        return
+    trash = Path(ENV["XDG_DATA_HOME"]) / "Trash/files"
+    fake = out / "fake-zoxide"
+    fake.mkdir()
+    with tempfile.TemporaryDirectory(dir=memory) as other:
+        (fake / "zoxide").write_text(f"#!/bin/sh\necho {other}\n")
+        (fake / "zoxide").chmod(0o755)
+        t = Terminal(root, env={**ENV, "PATH": f"{fake}:{ENV['PATH']}"})
+        t.see("sub/")
+        t.send("\x1bx")
+        t.see("Took sub")
+        t.send("\x1bz")
+        t.see("Jump to>", Path(other).name)
+        t.send(ENTER)
+        t.see("nothing to show")
+        t.send("\x1bv")
+        t.see("Moved 1 items to another drive; the originals are in the trash")
+        assert (Path(other) / "sub/inner.txt").read_text().startswith("first")
+        assert not (root / "sub").exists() and (trash / "sub/inner.txt").exists()
+        t.send(ctrl("q"))
+        assert t.closed() == 0
+
+
+def refresh_size_and_jump(root, out):
+    fake = out / "fake-zoxide"
+    fake.mkdir()
+    (fake / "zoxide").write_text(f"#!/bin/sh\necho {root}/sub/deeper\necho {root}/sub\n")
+    (fake / "zoxide").chmod(0o755)
+    t = Terminal(root, env={**ENV, "PATH": f"{fake}:{ENV['PATH']}"})
+    t.see("sub/")
+    (root / "appears.txt").write_text("x")
+    # A busy machine makes the refresh wait longer, by design.
+    t.wait(lambda s: "appears.txt" in s, "refresh", seconds=15)
+    t.send("\x1bs")
+    t.see("23 B in 1 folders")
+    t.send("\x1bz")
+    t.see("Jump to>", "/sub/deeper/")
+    t.send("deeper" + ENTER)
+    t.see("nothing to show")
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+    t = Terminal(root, env={**ENV, "PATH": str(out)})
+    t.see("sub/")
+    t.send("\x1bz")
+    t.see("zoxide:")
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+
+
+def own_keys(root):
+    template = subprocess.run([QFM, "--print-keys"], capture_output=True, text=True, check=True)
+    assert "# rename = f2, alt+r" in template.stdout
+    file = Path(ENV["XDG_CONFIG_HOME"]) / "qfm/keys.conf"
+    file.parent.mkdir()
+    file.write_text(template.stdout + "sort = f5\nmark = ctrl+t\nhelp = f3\n")
+    t = Terminal(root)
+    t.see("sub/", "Ctrl+T mark")
+    t.send("\x1b[15~")
+    t.see("sort: size")
+    t.send(ctrl("s"))
+    t.send(ctrl("t"))
+    t.see("sort: size", "1 marked")
+    t.send(ctrl("a"))
+    t.see("4 marked")
+    t.send(ESC)
+    t.gone("4 marked")
+    t.send("?")
+    t.see("F5", "? F3")
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+    file.unlink()
+    file.symlink_to("/missing/keys.conf")
+    t = Terminal(root)
+    t.see("Cannot read", "keys.conf")
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+    file.unlink()
+    file.write_text("sort = x\nfly = f9\n")
+    t = Terminal(root)
+    t.see("keys.conf line 1: 'x' needs ctrl or alt", "(and 1 more)")
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+
+
+def settings_are_remembered(root, out):
+    settings = {**ENV, "XDG_STATE_HOME": str(out / "state")}
+    t = Terminal(root, env=settings)
+    t.see("sub/")
+    t.send(ctrl("s"))
+    t.see("sort: size")
+    t.send(DOWN + DOWN)
+    t.see("BROWSE  3/")
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+    t = Terminal(root, env=settings)
+    t.see("sort: size", "BROWSE  3/")
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+
+
+SCENARIOS = [
+    browse,
+    navigate_and_change_dir,
+    quit_writes_nothing,
+    recursive_lists,
+    search_and_edit,
+    missing_tools_are_reported,
+    image_preview,
+    open_and_copy,
+    info_preview_and_code,
+    mark_and_fix_permissions,
+    scroll_preview,
+    change_files,
+    move_to_another_drive,
+    refresh_size_and_jump,
+    settings_are_remembered,
+    own_keys,
+    bad_start,
+    terminal_loss_ends_the_process,
+]
+
+
+def run(number):
+    scenario = SCENARIOS[number]
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        folders = {name: base / name for name in ("tree", "scratch", "home", "state", "data", "config")}
+        for folder in folders.values():
+            folder.mkdir()
+        ENV.clear()
+        ENV.update(
+            os.environ,
+            HOME=str(folders["home"]),
+            XDG_STATE_HOME=str(folders["state"]),
+            XDG_DATA_HOME=str(folders["data"]),
+            XDG_CONFIG_HOME=str(folders["config"]),
+            TERM="xterm-256color",
+            LC_ALL="C.UTF-8",
+        )
+        make_tree(folders["tree"])
+        places = [folders["tree"], folders["scratch"]]
+        scenario(*places[: len(signature(scenario).parameters)])
+
+
+if __name__ == "__main__":
+    chosen = [n for n, s in enumerate(SCENARIOS) if s.__name__ in sys.argv[2:] or not sys.argv[2:]]
+    if not chosen:
+        sys.exit("no such scenario")
+    with ProcessPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
+        jobs = [pool.submit(run, number) for number in chosen]
+    failed = 0
+    for scenario, job in zip([SCENARIOS[number] for number in chosen], jobs):
+        if error := job.exception():
+            failed += 1
+            print(f"FAILED {scenario.__name__}: {error!r}\n{error}\n{error.__cause__}")
+    if failed:
+        sys.exit(f"{failed} scenarios failed")
+    print(f"TUI tests passed ({len(chosen)} scenarios)")
