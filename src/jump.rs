@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::listing::Entry;
+use crate::listing::{self, Entry};
 
 pub fn folders() -> Result<Vec<Entry>, String> {
     let output = Command::new("zoxide")
@@ -18,12 +18,14 @@ pub fn folders() -> Result<Vec<Entry>, String> {
         let first = error.lines().next().unwrap_or("failed");
         return Err(format!("zoxide: {first}"));
     }
-    Ok(output
+    let paths: Vec<PathBuf> = output
         .stdout
         .split(|&b| b == b'\n')
         .filter(|line| !line.is_empty())
-        // No path is inside the empty root, so the names stay complete.
-        .map(|line| Entry::new(Path::new("\0"), PathBuf::from(OsStr::from_bytes(line))))
-        .filter(|entry| entry.is_dir)
-        .collect())
+        .map(|line| PathBuf::from(OsStr::from_bytes(line)))
+        .collect();
+    // No path is inside the empty root, so the names stay complete.
+    let mut found = listing::entries(Path::new("\0"), &paths);
+    found.retain(|entry| entry.is_dir);
+    Ok(found)
 }

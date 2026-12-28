@@ -44,8 +44,8 @@ qfm runs without the programs below, but the matching feature needs them:
 The package holds a static binary, so it does not depend on the glibc version.
 
 ```sh
-deb=qfm_0.2.0_$(dpkg --print-architecture).deb
-base=https://github.com/csegura/qfm/releases/download/v0.2.0
+deb=qfm_0.2.1_$(dpkg --print-architecture).deb
+base=https://github.com/csegura/qfm/releases/download/v0.2.1
 curl -fL -O $base/$deb -O $base/$deb.sha256
 sha256sum -c $deb.sha256
 sudo apt install ./$deb
@@ -203,7 +203,7 @@ It shows what would change and waits for `y`.
 
 The preview is on the right when the terminal is at least 80 columns wide.
 
-- Folders are listed by `ls`, with the colors of `LS_COLORS`.
+- Folders show their first 500 names, with the colors of `LS_COLORS`.
 - Images (PNG, JPEG, GIF, BMP, WebP, TIFF, ICO) use the Sixel, Kitty or iTerm2 protocol when the
   terminal reports one. Otherwise they are drawn with block characters, at low resolution.
 - On narrower terminals, Alt+I still shows the file information below the list.

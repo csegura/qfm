@@ -47,3 +47,7 @@
 - Refuse keys that a terminal sends as another key, because `ctrl+alt+m` ran Enter instead of the chosen action.
 - Remove the mark of an item that leaves the list, because the trash and move also took items that were hidden.
 - Give `ls` a known terminal type, because folder previews had no colors when `LS_COLORS` was not set.
+
+## 2026-12-28
+- Read file details once, and 16 at a time, because one read takes 3 ms on a Windows drive and a folder of 5,000 files blocked the screen for 16 s.
+- Build the folder preview in qfm instead of running `ls`, because `ls --color` took 7 s for a large folder and delayed every later preview.

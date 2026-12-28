@@ -1,15 +1,16 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use ansi_to_tui::IntoText;
 use ratatui::layout::Size;
-use ratatui::text::Text;
+use ratatui::text::{Line, Span, Text};
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::Protocol;
 
-use crate::listing::{self, Show, Sort};
+use crate::colors::Colors;
+use crate::listing::{self, Show};
 use crate::picture;
 use crate::text;
 
@@ -21,7 +22,7 @@ const BAT_MAX: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
-    pub path: std::path::PathBuf,
+    pub path: PathBuf,
     pub line: Option<usize>,
     pub show: Show,
     /// Show `stat` instead of the content.
@@ -41,7 +42,7 @@ impl Default for Content {
     }
 }
 
-pub fn render(target: &Target, picker: &Picker) -> Content {
+pub fn render(target: &Target, picker: &Picker, colors: &Colors) -> Content {
     let image = !target.info && picture::is_image(&target.path) && target.path.is_file();
     // The image library panics on a pane without room. The size is known after the first draw.
     if image && (target.area.width == 0 || target.area.height == 0) {
@@ -53,7 +54,7 @@ pub fn render(target: &Target, picker: &Picker) -> Content {
         picture::load(&target.path, target.area, picker)
             .map(|(info, protocol)| Content::Image { info, protocol })
     } else {
-        build(target).map(Content::Text)
+        build(target, colors).map(Content::Text)
     };
     content.unwrap_or_else(|e| Content::Text(Text::raw(format!("Cannot preview: {e}"))))
 }
@@ -78,10 +79,10 @@ fn stat(path: &Path) -> io::Result<Text<'static>> {
     Ok(Text::raw(lines.join("\n")))
 }
 
-fn build(target: &Target) -> io::Result<Text<'static>> {
+fn build(target: &Target, colors: &Colors) -> io::Result<Text<'static>> {
     let meta = fs::metadata(&target.path)?;
     if meta.is_dir() {
-        return folder(&target.path, target.show);
+        return folder(&target.path, target.show, colors);
     }
     // Opening a pipe or a device can block for ever.
     if !meta.is_file() {
@@ -103,69 +104,59 @@ fn build(target: &Target) -> io::Result<Text<'static>> {
     plain(&target.path, first)
 }
 
-/// Uses `ls`, so that the colors follow `LS_COLORS` like the shell does.
-fn folder(path: &Path, show: Show) -> io::Result<Text<'static>> {
-    let mut command = Command::new("ls");
-    command.args([
-        "-1p",
-        "--color=always",
-        "--quoting-style=literal",
-        "--hide-control-chars",
-        "--group-directories-first",
-    ]);
-    if show.hidden() {
-        command.arg("-A");
+/// Reads the details of the rows on screen only, so that a large folder does not delay
+/// the previews that follow.
+fn folder(path: &Path, show: Show, colors: &Colors) -> io::Result<Text<'static>> {
+    let mut items = Vec::new();
+    let mut unreadable = 0;
+    for item in fs::read_dir(path)? {
+        match item.and_then(|item| Ok((item.file_type()?, item))) {
+            Ok((kind, item)) if show.accepts(&item.file_name()) => {
+                // The type comes with the name. Only a link has to be followed.
+                let is_dir = kind.is_dir() || (kind.is_symlink() && item.path().is_dir());
+                let name = item.file_name().to_string_lossy().to_lowercase();
+                items.push((!is_dir, name, item.path()));
+            }
+            Ok(_) => {}
+            Err(_) => unreadable += 1,
+        }
     }
-    if show != Show::All {
-        command.arg("--ignore=.git");
-    }
-    // In the C locale, `ls` shows each non-ASCII letter as `?`.
-    command.env("LC_ALL", "C.UTF-8");
-    // Without `LS_COLORS`, `ls` gives no colors to a terminal type that it does not know.
-    command.env("TERM", "xterm-256color");
-    let output = command.arg("--").arg(path).stdin(Stdio::null()).output();
-    let Ok(output) = output else {
-        return plain_folder(path, show);
-    };
-    let mut text = output.stdout.into_text().map_err(io::Error::other)?;
-    for span in text.lines.iter_mut().flat_map(|line| &mut line.spans) {
-        span.style.bg = None;
-        span.content = text::sanitize(&span.content).into();
-    }
-    if text.lines.len() > LINES {
-        text.lines.truncate(LINES);
-        text.lines.push(CUT.into());
-    }
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        let first = error.lines().next().unwrap_or("ls failed");
-        text.lines.push(text::sanitize(first).into());
-    } else if output.stdout.is_empty() {
+    if items.is_empty() && unreadable == 0 {
         let empty = match show {
             Show::NoHidden => "(no visible files)",
             Show::Hidden if path.join(".git").exists() => "(only .git)",
             _ => "(empty folder)",
         };
-        text = Text::raw(empty);
+        return Ok(Text::raw(empty));
     }
-    Ok(text)
-}
-
-fn plain_folder(path: &Path, show: Show) -> io::Result<Text<'static>> {
-    let mut entries = listing::read_folder(path, show)?.entries;
-    Sort::Name.apply(&mut entries);
-    let mut names: Vec<String> = entries
+    items.sort();
+    let cut = items.len() > LINES;
+    items.truncate(LINES);
+    let (is_file, paths): (Vec<bool>, Vec<PathBuf>) = items
+        .into_iter()
+        .map(|(file, _, path)| (file, path))
+        .unzip();
+    let entries = listing::entries(path, &paths);
+    // A folder that can be listed but not entered gives names without details.
+    unreadable += entries.iter().filter(|e| e.unknown).count();
+    let mut lines: Vec<Line> = entries
         .iter()
-        .take(LINES)
-        .map(|e| {
-            let slash = if e.is_dir { "/" } else { "" };
-            format!("{}{slash}", text::sanitize(&e.name))
+        .zip(is_file)
+        .map(|(entry, is_file)| {
+            let slash = if is_file { "" } else { "/" };
+            Line::from(vec![
+                Span::styled(text::sanitize(&entry.name), colors.style(entry)),
+                Span::raw(slash),
+            ])
         })
         .collect();
-    if entries.len() > LINES {
-        names.push(CUT.into());
+    if cut {
+        lines.push(CUT.into());
     }
-    Ok(Text::raw(names.join("\n")))
+    if unreadable > 0 {
+        lines.push(format!("{unreadable} items could not be read").into());
+    }
+    Ok(Text::from(lines))
 }
 
 /// `None` when `bat` is not installed or fails; the caller then shows plain text.
@@ -245,7 +236,7 @@ mod tests {
             info: false,
             area: Size::new(40, 20),
         };
-        render(&target, &Picker::halfblocks())
+        render(&target, &Picker::halfblocks(), &Colors::from_env())
     }
 
     fn text_of(content: Content) -> Text<'static> {
@@ -287,6 +278,31 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_cannot_be_entered_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("closed");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("file"), "").unwrap();
+        fs::set_permissions(&dir, PermissionsExt::from_mode(0o444)).unwrap();
+        let shown = shown(&dir);
+        fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(shown, "sub/\nfile\n2 items could not be read");
+    }
+
+    #[test]
+    fn a_large_folder_is_cut_with_folders_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..LINES {
+            fs::write(tmp.path().join(format!("f{i:03}")), "").unwrap();
+        }
+        fs::create_dir(tmp.path().join("zz")).unwrap();
+        let shown = shown(tmp.path());
+        assert!(shown.starts_with("zz/\nf000\n"));
+        assert!(shown.ends_with(&format!("f498\n{CUT}")));
+    }
+
+    #[test]
     fn a_pane_without_room_and_hidden_only_folders() {
         let tmp = tempfile::tempdir().unwrap();
         let image = tmp.path().join("a.png");
@@ -299,10 +315,14 @@ mod tests {
             area: Size::ZERO,
         };
         let picker = Picker::halfblocks();
-        assert_eq!(text_of(render(&target(&image), &picker)).height(), 0);
+        let colors = Colors::from_env();
+        assert_eq!(
+            text_of(render(&target(&image), &picker, &colors)).height(),
+            0
+        );
         fs::remove_file(image).unwrap();
         fs::write(tmp.path().join(".env"), "").unwrap();
-        let folder = text_of(render(&target(tmp.path()), &picker));
+        let folder = text_of(render(&target(tmp.path()), &picker, &colors));
         assert_eq!(folder.to_string(), "(no visible files)");
     }
 
@@ -316,7 +336,8 @@ mod tests {
             info: true,
             area: Size::ZERO,
         };
-        let shown = text_of(render(&target, &Picker::halfblocks())).to_string();
+        let shown = render(&target, &Picker::halfblocks(), &Colors::from_env());
+        let shown = text_of(shown).to_string();
         assert!(shown.contains("Modify:") && shown.contains("Access:"));
     }
 

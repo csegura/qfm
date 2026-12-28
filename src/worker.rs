@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ratatui_image::picker::Picker;
 
+use crate::colors::Colors;
 use crate::git;
 use crate::jump;
 use crate::listing::{self, Entry, Kind, Show, WalkSummary};
@@ -59,12 +60,13 @@ impl Workers {
         let (previews, requests) = channel::<Target>();
         let out = events.clone();
         thread::spawn(move || {
+            let colors = Colors::from_env();
             while let Ok(mut target) = requests.recv() {
                 // Only the newest request still matters.
                 while let Ok(newer) = requests.try_recv() {
                     target = newer;
                 }
-                let content = preview::render(&target, &picker);
+                let content = preview::render(&target, &picker, &colors);
                 if out.send(Event::Preview(target, content)).is_err() {
                     break;
                 }

@@ -3,14 +3,20 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
+use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::SystemTime;
 
 use walkdir::WalkDir;
 
 pub const WALK_LIMIT: usize = 50_000;
 const WALK_BATCH: usize = 500;
+/// On a Windows drive in WSL, the details of one file take milliseconds. Waiting for many of
+/// them at once is about twenty times faster.
+const THREADS: usize = 16;
+const PARALLEL_FROM: usize = 2 * THREADS;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -29,8 +35,11 @@ pub struct Entry {
 impl Entry {
     pub fn new(root: &Path, path: PathBuf) -> Self {
         let link = fs::symlink_metadata(&path).ok();
-        // A broken link has no target, so it keeps the data of the link itself.
-        let meta = fs::metadata(&path).ok().or_else(|| link.clone());
+        // Only a link needs a second read. A broken link keeps the data of the link itself.
+        let target = link.as_ref().filter(|meta| meta.is_symlink());
+        let meta = target
+            .and_then(|_| fs::metadata(&path).ok())
+            .or_else(|| link.clone());
         Self {
             unknown: meta.is_none(),
             link_meta: link,
@@ -52,6 +61,28 @@ impl Entry {
         let mode = |e: &Self| e.link_meta.as_ref().map(MetadataExt::mode);
         self.path == other.path && shown(self) == shown(other) && mode(self) == mode(other)
     }
+}
+
+/// Reads the details of many paths, and keeps their order.
+pub fn entries(root: &Path, paths: &[PathBuf]) -> Vec<Entry> {
+    let read = |part: &[PathBuf]| -> Vec<Entry> {
+        part.iter()
+            .map(|path| Entry::new(root, path.clone()))
+            .collect()
+    };
+    if paths.len() < PARALLEL_FROM {
+        return read(paths);
+    }
+    thread::scope(|scope| {
+        let parts: Vec<_> = paths
+            .chunks(paths.len().div_ceil(THREADS))
+            .map(|part| scope.spawn(move || read(part)))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|part| part.join().unwrap_or_else(|e| panic::resume_unwind(e)))
+            .collect()
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +162,7 @@ impl Show {
         self != Self::NoHidden
     }
 
-    fn accepts(self, name: &OsStr) -> bool {
+    pub fn accepts(self, name: &OsStr) -> bool {
         self == Self::All || (name != ".git" && (self.hidden() || !is_hidden(name)))
     }
 }
@@ -156,19 +187,17 @@ pub struct Folder {
 }
 
 pub fn read_folder(dir: &Path, show: Show) -> io::Result<Folder> {
-    let mut entries = Vec::new();
+    let mut paths = Vec::new();
     let mut unreadable = 0;
     for item in fs::read_dir(dir)? {
         match item {
-            Ok(item) if show.accepts(&item.file_name()) => {
-                let entry = Entry::new(dir, item.path());
-                unreadable += usize::from(entry.unknown);
-                entries.push(entry);
-            }
+            Ok(item) if show.accepts(&item.file_name()) => paths.push(item.path()),
             Ok(_) => {}
             Err(_) => unreadable += 1,
         }
     }
+    let entries = entries(dir, &paths);
+    unreadable += entries.iter().filter(|e| e.unknown).count();
     Ok(Folder {
         entries,
         unreadable,
@@ -191,6 +220,12 @@ pub fn walk(
     let mut summary = WalkSummary::default();
     let mut batch = Vec::new();
     let mut count = 0;
+    let mut send = |paths: &mut Vec<PathBuf>, unreadable: &mut usize| {
+        let found = entries(root, paths);
+        *unreadable += found.iter().filter(|e| e.unknown).count();
+        paths.clear();
+        emit(found);
+    };
     let items = WalkDir::new(root)
         .min_depth(1)
         .sort_by_file_name()
@@ -217,14 +252,12 @@ pub fn walk(
             break;
         }
         count += 1;
-        let entry = Entry::new(root, item.into_path());
-        summary.unreadable += usize::from(entry.unknown);
-        batch.push(entry);
+        batch.push(item.into_path());
         if batch.len() == WALK_BATCH {
-            emit(std::mem::take(&mut batch));
+            send(&mut batch, &mut summary.unreadable);
         }
     }
-    emit(batch);
+    send(&mut batch, &mut summary.unreadable);
     summary
 }
 
@@ -281,6 +314,22 @@ mod tests {
             |b| found.extend(b),
         );
         assert_eq!(names(&found), ["Alpha", "big", "zdir/inner"]);
+    }
+
+    #[test]
+    fn many_entries_are_read_in_order_and_links_show_their_target() {
+        let tmp = tree();
+        std::os::unix::fs::symlink("big", tmp.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("gone", tmp.path().join("broken")).unwrap();
+        let mut paths: Vec<PathBuf> = (0..100)
+            .map(|i| tmp.path().join(format!("missing{i}")))
+            .collect();
+        paths.extend(["link", "broken", "zdir"].map(|n| tmp.path().join(n)));
+        let found = entries(tmp.path(), &paths);
+        assert_eq!(names(&found)[..2], ["missing0", "missing1"]);
+        assert_eq!(names(&found)[100..], ["link", "broken", "zdir"]);
+        assert!(found[0].unknown && found[100].size == 6);
+        assert!(!found[101].unknown && !found[101].is_dir && found[102].is_dir);
     }
 
     #[test]
