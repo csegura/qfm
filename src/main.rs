@@ -23,12 +23,14 @@ mod text;
 mod theme;
 mod trash;
 mod ui;
+mod viewers;
 mod worker;
 
 use std::io::{self, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -143,8 +145,9 @@ fn session(
         ),
     };
     let mut app = App::new(dir, workers, state).map_err(|e| with_path(dir, e))?;
-    let (keymap, key_problem) = keys::load();
+    let (keymap, viewers, key_problem) = keys::load();
     app.keys = keymap;
+    app.viewers = viewers;
     let problems: Vec<String> = [key_problem, problem].into_iter().flatten().collect();
     app.message = (!problems.is_empty()).then(|| problems.join("; "));
     let outcome = event_loop(terminal, &mut app, &events, stop);
@@ -152,6 +155,20 @@ fn session(
         *saved = app.into_state().save(file).map_err(|e| with_path(file, e));
     }
     outcome
+}
+
+/// Runs a program that uses the whole screen, then reads the folder again.
+fn run_in_terminal(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    program: Command,
+) -> io::Result<()> {
+    let result = external::run(terminal, program)?;
+    app.reload();
+    if let Err(e) = result {
+        app.message = Some(e.to_string());
+    }
+    Ok(())
 }
 
 /// Asks the terminal how it can show images. Without an answer, block characters are used.
@@ -208,11 +225,12 @@ fn event_loop(
             Effect::Code(dir) => app.open_in_code(&dir),
             Effect::Copy { paths, windows } => app.copy_paths(&paths, windows),
             Effect::Edit { path, line } => {
-                let result = external::edit(terminal, &path, line)?;
-                app.reload();
-                if let Err(e) = result {
-                    app.message = Some(e.to_string());
-                }
+                let editor = external::editor(&path, line);
+                run_in_terminal(terminal, app, editor)?;
+            }
+            Effect::View { command, path } => {
+                let viewer = external::viewer(&command, &path);
+                run_in_terminal(terminal, app, viewer)?;
             }
         }
     }

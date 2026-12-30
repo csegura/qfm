@@ -21,6 +21,7 @@ use crate::picture;
 use crate::preview::{Content, Target};
 use crate::search::{self, Match, Search};
 use crate::state::State;
+use crate::viewers::Viewers;
 use crate::worker::{Cancel, Event, Refresh, Workers};
 
 pub use files::{Ask, Held, Running};
@@ -44,6 +45,7 @@ pub enum Mode {
 pub enum Effect {
     None,
     Edit { path: PathBuf, line: Option<usize> },
+    View { command: Vec<String>, path: PathBuf },
     Quit { cwd: Option<PathBuf> },
     Open(PathBuf),
     Copy { paths: Vec<PathBuf>, windows: bool },
@@ -110,6 +112,7 @@ pub struct App {
     pub done: Option<String>,
     pub colors: Colors,
     pub keys: Keymap,
+    pub viewers: Viewers,
     workers: Workers,
     previewed: Option<Target>,
     walk: Option<Cancel>,
@@ -159,6 +162,7 @@ impl App {
             done: None,
             colors: Colors::from_env(),
             keys: Keymap::default(),
+            viewers: Viewers::default(),
             workers,
             previewed: None,
             walk: None,
@@ -839,8 +843,22 @@ impl App {
                 }
                 Effect::None
             }
-            _ => self.edit(),
+            _ => self.view(),
         }
+    }
+
+    /// The viewer of the file, or else the editor. A search result is a line for the editor.
+    fn view(&mut self) -> Effect {
+        if let Some(Target {
+            path, line: None, ..
+        }) = self.selected_target()
+            && let Some(command) = self.viewers.command(&path)
+            && path.is_file()
+        {
+            let command = command.to_vec();
+            return Effect::View { command, path };
+        }
+        self.edit()
     }
 
     fn edit(&mut self) -> Effect {

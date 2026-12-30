@@ -51,3 +51,6 @@
 ## 2026-12-28
 - Read file details once, and 16 at a time, because one read takes 3 ms on a Windows drive and a folder of 5,000 files blocked the screen for 16 s.
 - Build the folder preview in qfm instead of running `ls`, because `ls --color` took 7 s for a large folder and delayed every later preview.
+
+## 2026-12-30
+- Let `view` lines of `keys.conf` choose a program per extension, because `qv` and `qsql` show spreadsheets and databases that an editor cannot.

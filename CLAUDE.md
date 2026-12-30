@@ -16,6 +16,7 @@ The Makefile sets `CARGO_TARGET_DIR` under `~/.cache`, because builds on `/mnt/e
 
 - `app.rs` holds the state. `keys.rs` has the table of actions with their default keys, and reads the user's `~/.config/qfm/keys.conf`. `ui.rs` only draws.
 - `footer.rs` draws the bottom bar, `help.rs` the key popup (a test fails when an action of `keys.rs` is missing). Messages must take key names from `app.keys.label`. `preview.rs` builds text and folder previews, `picture.rs` image previews.
+- `viewers.rs` reads the `view` lines of `keys.conf`: the programs that open some kinds of files.
 - `colors.rs` maps `LS_COLORS` to styles. `desktop.rs` opens files and copies paths. Tests must use stand-ins for `explorer.exe` and `clip.exe`.
 - `worker.rs` runs previews, walks, git and `rg` on threads. Results carry a job id or a target, so stale results are dropped.
 - `ops.rs` creates, renames, copies and moves; `trash.rs` deletes to the trash. `app/files.rs` asks and starts them. They must never replace an item or delete one for good.

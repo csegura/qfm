@@ -52,11 +52,7 @@ const SECTIONS: &[Section] = &[
                 "move the cursor",
             ),
             row(&[Action::First, Action::Last], "first or last row"),
-            with_fixed(
-                "Enter",
-                &[Action::Into],
-                "open the folder, or edit the file",
-            ),
+            with_fixed("Enter", &[Action::Into], "open folder, view or edit file"),
             with_fixed("Backspace", &[Action::Parent], "parent folder"),
             row(&[Action::Jump], "jump to a folder that zoxide knows"),
         ],

@@ -189,6 +189,49 @@ def search_and_edit(root, out):
     assert t.closed() == 0
 
 
+def viewers(root, out):
+    log = out / "viewer.log"
+    viewer = out / "viewer"
+    viewer.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+    viewer.chmod(0o755)
+    editor = out / "editor"
+    editor.write_text(f'#!/bin/sh\necho "edit $@" >> {log}\n')
+    editor.chmod(0o755)
+    (root / "zz data.CSV").write_text("a,b\n")
+    (root / "zz.db").write_text("x")
+    file = Path(ENV["XDG_CONFIG_HOME"]) / "qfm/keys.conf"
+    file.parent.mkdir()
+    sleeper = out / "sleeper"
+    sleeper.write_text("#!/bin/sh\necho RUNNING\nexec sleep 20\n")
+    sleeper.chmod(0o755)
+    (root / "zz.log").write_text("x")
+    file.write_text(
+        f"view csv = {viewer} --flag\nview db = no-such-viewer\nview log = {sleeper}\n"
+    )
+    t = Terminal(root, env={**ENV, "EDITOR": str(editor)})
+    t.see("zz data.CSV")
+    t.send("zzdata")
+    t.send(ENTER)
+    t.wait(lambda _: log.exists(), "viewer ran")
+    path = root / "zz data.CSV"
+    assert log.read_text().splitlines() == [f"--flag {path}"]
+    t.send(ctrl("e"))
+    t.wait(lambda _: len(log.read_text().splitlines()) == 2, "editor ran")
+    assert log.read_text().splitlines()[1] == f"edit {path}"
+    t.send(ESC)
+    t.send("zzdb")
+    t.send(ENTER)
+    t.see("no-such-viewer:")
+    t.send(ESC)
+    t.send("zzlog")
+    t.send(ENTER)
+    t.see("RUNNING")
+    t.send(ctrl("c"))
+    t.see("sleeper ended with signal", "BROWSE")
+    t.send(ctrl("q"))
+    assert t.closed() == 0
+
+
 def missing_tools_are_reported(root, out):
     t = Terminal(root, env={**ENV, "PATH": str(out), "EDITOR": "no-such-editor"})
     t.see("alpha.txt", "git:")
@@ -533,6 +576,7 @@ SCENARIOS = [
     own_keys,
     bad_start,
     terminal_loss_ends_the_process,
+    viewers,
 ]
 
 

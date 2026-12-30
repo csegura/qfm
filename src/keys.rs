@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::dirs;
+use crate::viewers::{self, Viewers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -246,7 +247,7 @@ impl Keymap {
         let mut problems = Vec::new();
         for (number, line) in text.lines().enumerate() {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() || line.starts_with('#') || Viewers::is_line(line) {
                 continue;
             }
             match change(line, &changes) {
@@ -352,25 +353,29 @@ pub fn file() -> Option<PathBuf> {
 }
 
 /// Reads the user's file. The text describes what is wrong with it.
-pub fn load() -> (Keymap, Option<String>) {
+pub fn load() -> (Keymap, Viewers, Option<String>) {
+    let none = |problem| (Keymap::default(), Viewers::default(), problem);
     let Some(path) = file() else {
-        return (Keymap::default(), None);
+        return none(None);
     };
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         // A link to a file that is gone is a mistake, and no file is not.
         Err(e) if e.kind() == ErrorKind::NotFound && path.symlink_metadata().is_err() => {
-            return (Keymap::default(), None);
+            return none(None);
         }
-        Err(e) => return (Keymap::default(), Some(unreadable(&path.display(), &e))),
+        Err(e) => return none(Some(unreadable(&path.display(), &e))),
     };
-    let (keymap, problems) = Keymap::with_changes(&text);
+    let (keymap, mut problems) = Keymap::with_changes(&text);
+    let (viewers, wrong) = Viewers::parse(&text);
+    problems.extend(wrong.iter().map(|(line, e)| format!("line {line}: {e}")));
     let more = match problems.len() {
-        0 => return (keymap, None),
+        0 => return (keymap, viewers, None),
         1 => String::new(),
         count => format!(" (and {} more)", count - 1),
     };
-    (keymap, Some(format!("keys.conf {}{more}", problems[0])))
+    let problem = format!("keys.conf {}{more}", problems[0]);
+    (keymap, viewers, Some(problem))
 }
 
 fn unreadable(path: &dyn fmt::Display, error: &io::Error) -> String {
@@ -398,6 +403,7 @@ pub fn template() -> String {
     for (name, _, keys) in TABLE {
         text.push_str(&format!("# {name} = {keys}\n"));
     }
+    text.push_str(viewers::TEMPLATE);
     text
 }
 
@@ -422,6 +428,7 @@ mod tests {
     #[test]
     fn the_template_with_its_lines_active_gives_the_defaults() {
         let active: String = template()
+            .replace(viewers::TEMPLATE, "")
             .lines()
             .skip_while(|line| !line.is_empty())
             .map(|line| format!("{}\n", line.trim_start_matches("# ")))

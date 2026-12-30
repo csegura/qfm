@@ -102,7 +102,7 @@ Press `?` inside qfm to see them. You can [change them](#change-the-keys).
 | `?` with an empty filter, Alt+K, F1 | show the keys (some terminals keep F1) |
 | **Move** | |
 | Up, Down, PageUp, PageDown, Home, End | move the cursor |
-| Enter, Right | open the folder, or edit the file |
+| Enter, Right | open the folder, or [view](#viewers) or edit the file |
 | Left, Backspace with an empty filter | parent folder |
 | Alt+Z | jump to a folder that zoxide knows |
 | **Files** | |
@@ -173,6 +173,22 @@ trash = none
 - A wrong line changes nothing, and qfm shows it when it starts. The help shows your keys.
 - Some keys never reach qfm, because the terminal or tmux uses them.
 
+## Viewers
+
+Add `view` lines to the same `keys.conf` to open some kinds of files in other programs:
+
+```text
+view csv tsv xlsx docx = qv
+view db sqlite sqlite3 = qsql
+```
+
+- Enter or Right opens such a file in the program. Ctrl+E still opens the editor, and a content
+  search result opens the editor at its line.
+- The extension can be in upper or lower case. The file is added after the last argument. No shell
+  reads the line, so quotes and `~` do not work.
+- The program must use the terminal until you close it. qfm then comes back.
+- `qfm --print-keys` has these two lines as comments. Nothing is registered until you add a line.
+
 ## Change files
 
 - Nothing is replaced. A copy whose name exists becomes `name (2).txt`. A move or a rename stops
@@ -239,6 +255,7 @@ Builds go to `~/.cache/cargo-target/qfm`; set `CARGO_TARGET_DIR` to change that.
 |---|---|
 | `app.rs` | state and actions |
 | `keys.rs`, `help.rs` | key bindings and their popup |
+| `viewers.rs` | programs for some kinds of files |
 | `ui.rs`, `footer.rs` | drawing |
 | `listing.rs`, `filter.rs` | folders, recursive walk, fuzzy match |
 | `preview.rs`, `picture.rs` | text, folder and image previews |
